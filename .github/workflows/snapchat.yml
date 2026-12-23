@@ -1,0 +1,233 @@
+name: Snapchat-VMess-TLS
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 */6 * * *"
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - name: Install tools
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y wget unzip openssl curl jq python3
+
+      - name: Download Xray
+        run: |
+          wget -q https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip
+          unzip -q Xray-linux-64.zip
+          chmod +x xray
+
+      - name: Create self-signed cert
+        run: |
+          openssl req -x509 -newkey rsa:2048 -nodes -days 2 \
+            -keyout key.pem -out cert.pem \
+            -subj "/CN=www.snapchat.com"
+
+      - name: Create Xray server config
+        run: |
+          cat > server.json <<'EOF'
+          {
+            "log": {"loglevel": "warning"},
+            "inbounds": [
+              {
+                "listen": "127.0.0.1",
+                "port": 10000,
+                "protocol": "vmess",
+                "settings": {
+                  "clients": [
+                    {
+                      "id": "5c040f1d-45db-43bd-8d46-e4950e433735",
+                      "alterId": 0
+                    }
+                  ]
+                },
+                "streamSettings": {
+                  "network": "tcp",
+                  "security": "tls",
+                  "tlsSettings": {
+                    "certificates": [
+                      {
+                        "certificateFile": "./cert.pem",
+                        "keyFile": "./key.pem"
+                      }
+                    ]
+                  }
+                }
+              }
+            ],
+            "outbounds": [{"protocol": "freedom"}]
+          }
+          EOF
+
+      - name: Start Xray
+        run: |
+          nohup ./xray run -c server.json > xray.log 2>&1 &
+          sleep 3
+          cat xray.log
+
+      - name: Start bore TCP tunnel
+        run: |
+          wget -q https://github.com/ekzhang/bore/releases/download/v0.5.3/bore-v0.5.3-x86_64-unknown-linux-musl.tar.gz
+          tar -xzf bore-v0.5.3-x86_64-unknown-linux-musl.tar.gz
+          chmod +x bore
+          nohup ./bore local 10000 --to bore.pub > bore.log 2>&1 &
+          sleep 6
+          cat bore.log
+
+      - name: Generate links
+        run: |
+          HOST_PORT=$(grep -oE 'bore\.pub:[0-9]+' bore.log | tail -1)
+          HOST=$(echo "$HOST_PORT" | cut -d: -f1)
+          PORT=$(echo "$HOST_PORT" | cut -d: -f2)
+          echo "HOST=$HOST" >> "$GITHUB_ENV"
+          echo "PORT=$PORT" >> "$GITHUB_ENV"
+          echo "Tunnel: $HOST:$PORT"
+
+          cat > gen.py <<'PY'
+          import base64, json, os
+
+          host = os.environ["HOST"]
+          port = int(os.environ["PORT"])
+          uuid = "5c040f1d-45db-43bd-8d46-e4950e433735"
+
+          vm = {
+              "v": "2",
+              "ps": "Snapchat-GH",
+              "add": host,
+              "port": str(port),
+              "id": uuid,
+              "aid": "0",
+              "scy": "chacha20-poly1305",
+              "net": "tcp",
+              "type": "none",
+              "host": "",
+              "path": "",
+              "tls": "tls",
+              "sni": "www.snapchat.com",
+          }
+          vmess_link = "vmess://" + base64.b64encode(
+              json.dumps(vm, separators=(",", ":")).encode()
+          ).decode()
+
+          enc = {
+              "inbounds": [
+                  {"listen": "$SOCKS5_LISTEN_HOST", "port": "$SOCKS5_LISTEN_PORT",
+                   "protocol": "socks",
+                   "settings": {"auth": "noauth", "udp": True, "userLevel": 8}},
+                  {"listen": "$HTTP_LISTEN_HOST", "port": "$HTTP_LISTEN_PORT",
+                   "protocol": "http", "settings": {"userLevel": 8}},
+              ],
+              "log": {"loglevel": "none"},
+              "outbounds": [{
+                  "mux": {"concurrency": 8, "enabled": "$MUX_ENABLED"},
+                  "protocol": "vmess",
+                  "settings": {"vnext": [{
+                      "address": host,
+                      "port": port,
+                      "users": [{
+                          "alterId": 0,
+                          "encryption": "",
+                          "flow": "",
+                          "id": uuid,
+                          "level": 8,
+                          "security": "chacha20-poly1305",
+                      }],
+                  }]},
+                  "streamSettings": {
+                      "network": "tcp",
+                      "security": "tls",
+                      "tcpSettings": {},
+                      "tlsSettings": {
+                          "allowInsecure": True,
+                          "serverName": "www.snapchat.com",
+                      },
+                  },
+              }],
+              "policy": {
+                  "levels": {"8": {"connIdle": 300, "downlinkOnly": 1,
+                                   "handshake": 4, "uplinkOnly": 1}},
+                  "system": {"statsOutboundDownlink": False,
+                             "statsOutboundUplink": False},
+              },
+              "stats": {},
+          }
+
+          cfg = {
+              "type": "VMESS",
+              "name": "Snapchat-GH",
+              "VersionCode": 32,
+              "ExpiredAtTimestamp": 0,
+              "HardwareIdList": [],
+              "TunnelType": "VMESS",
+              "IsSshLocked": True,
+              "InjectConfig": {
+                  "IsEncrypted": False,
+                  "EncryptedMode": "DIRECT",
+                  "EncryptedProxyHost": "",
+                  "EncryptedProxyPort": "80",
+                  "EncryptedServerNameIndication": "",
+                  "EncryptedPayload": "",
+                  "EncryptedDnsttDnsHost": "",
+                  "EncryptedDnsttDnsPort": "0",
+                  "EncryptedDnsttServerName": "",
+                  "EncryptedDnsttPubkey": "",
+              },
+              "SshConfig": {
+                  "IsEncrypted": False,
+                  "IsLocked": True,
+                  "EncryptedHost": "",
+                  "EncryptedPort": "80",
+                  "EncryptedUsername": "",
+                  "EncryptedPassword": "",
+              },
+              "EncryptedConfig": enc,
+              "IsEncrypted": False,
+              "IsInjectModeEnabled": False,
+          }
+          dark_link = "darktunnel://" + base64.b64encode(
+              json.dumps(cfg, ensure_ascii=True, separators=(",", ":")).encode()
+          ).decode()
+
+          msg1 = (
+              "🟢 Snapchat GitHub Proxy\n"
+              f"Host: {host}\n"
+              f"Port: {port}\n"
+              f"UUID: {uuid}\n"
+              "SNI: www.snapchat.com\n\n"
+              f"VMESS:\n{vmess_link}"
+          )
+          with open("telegram_msg_1.txt", "w", encoding="utf-8") as f:
+              f.write(msg1)
+          with open("telegram_msg_2.txt", "w", encoding="utf-8") as f:
+              f.write(dark_link)
+
+          print(msg1)
+          print()
+          print(dark_link)
+          PY
+
+          python3 gen.py
+
+      - name: Send to Telegram
+        run: |
+          BOT_TOKEN="9059596087:AAFOMDn4qjcztIb1rq257P7X3OYufrK5_mA"
+          CHAT_ID="6425100163"
+
+          curl -s -X POST "https://api.telegram.org/bot${BOT_TOKEN}/sendMessage" \
+            -d "chat_id=${CHAT_ID}" \
+            -d "disable_web_page_preview=true" \
+            --data-urlencode "text@telegram_msg_1.txt"
+          echo "msg1 sent"
+
+          curl -s -X POST "https://api.telegram.org/bot${BOT_TOKEN}/sendMessage" \
+            -d "chat_id=${CHAT_ID}" \
+            -d "disable_web_page_preview=true" \
+            --data-urlencode "text@telegram_msg_2.txt"
+          echo "msg2 sent"
+
+      - name: Keep alive 5h45m
+        run: sleep 20700
