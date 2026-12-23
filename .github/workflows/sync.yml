@@ -13,7 +13,7 @@ jobs:
       - name: Setup
         run: |
           sudo apt-get update -y >/dev/null
-          sudo apt-get install -y wget unzip openssl curl jq python3 >/dev/null 2>&1
+          sudo apt-get install -y wget unzip openssl curl python3 openssh-client >/dev/null 2>&1
 
       - name: Fetch core
         run: |
@@ -26,7 +26,8 @@ jobs:
         run: |
           openssl req -x509 -newkey rsa:2048 -nodes -days 2 \
             -keyout k.pem -out c.pem \
-            -subj "/CN=www.snapchat.com" >/dev/null 2>&1
+            -subj "/CN=www.snapchat.com" \
+            -addext "subjectAltName=DNS:www.snapchat.com" >/dev/null 2>&1
 
       - name: Prepare config
         run: |
@@ -68,6 +69,7 @@ jobs:
         run: |
           nohup ./xray run -c app.json > app.log 2>&1 &
           sleep 3
+          cat app.log
 
       - name: Start tunnel
         run: |
@@ -75,18 +77,45 @@ jobs:
           tar -xzf tun.tgz
           chmod +x bore
           rm -f tun.tgz
+
           nohup ./bore local 10000 --to bore.pub > tun.log 2>&1 &
-          sleep 6
-          cat tun.log
+          BPID=$!
+          sleep 7
+          HP=$(grep -oE 'bore\.pub:[0-9]+' tun.log | tail -1 || true)
+
+          if [ -z "$HP" ]; then
+            kill $BPID 2>/dev/null || true
+            echo "trying pinggy"
+            nohup ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -T -p 443 -R0:127.0.0.1:10000 tcp@a.pinggy.io > tun.log 2>&1 &
+            PPID2=$!
+            sleep 10
+            HP=$(sed 's/\x1b\[[0-9;]*m//g' tun.log | grep -oE 'tcp://[^ ]+:[0-9]+' | tail -1 | sed 's#tcp://##' || true)
+          fi
+
+          if [ -z "$HP" ]; then
+            kill $PPID2 2>/dev/null || true
+            echo "trying serveo"
+            nohup ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -T -R 0:127.0.0.1:10000 serveo.net > tun.log 2>&1 &
+            SPID=$!
+            sleep 10
+            HP=$(sed 's/\x1b\[[0-9;]*m//g' tun.log | grep -oE 'serveo\.net:[0-9]+' | tail -1 || true)
+          fi
+
+          if [ -z "$HP" ]; then
+            echo "ALL TUNNELS FAILED"
+            cat tun.log
+            exit 1
+          fi
+
+          echo "node: $HP"
+          echo "HP=$HP" >> $GITHUB_ENV
 
       - name: Build info
         run: |
-          HP=$(grep -oE 'bore\.pub:[0-9]+' tun.log | tail -1)
-          A=$(echo "$HP" | cut -d: -f1)
-          B=$(echo "$HP" | cut -d: -f2)
-          echo "node: $A:$B"
+          HOST=$(echo "$HP" | cut -d: -f1)
+          PORT=$(echo "$HP" | cut -d: -f2)
 
-          python3 - "$A" "$B" <<'PY'
+          python3 - "$HOST" "$PORT" <<'PY'
           import base64, json, sys
 
           host = sys.argv[1]
@@ -96,7 +125,7 @@ jobs:
 
           vm = {
               "v": "2",
-              "ps": "Profile-1",
+              "ps": "1",
               "add": host,
               "port": str(port),
               "id": uid,
@@ -158,7 +187,7 @@ jobs:
 
           cfg = {
               "type": "VMESS",
-              "name": "Profile-1",
+              "name": "1",
               "VersionCode": 32,
               "ExpiredAtTimestamp": 0,
               "HardwareIdList": [],
@@ -184,20 +213,17 @@ jobs:
                   "EncryptedUsername": "",
                   "EncryptedPassword": "",
               },
-              "EncryptedConfig": enc,
+              "EncryptedConfig": json.dumps(enc, ensure_ascii=True, separators=(",", ":")),
               "IsEncrypted": False,
               "IsInjectModeEnabled": False,
           }
+
           dark_link = "darktunnel://" + base64.b64encode(
               json.dumps(cfg, ensure_ascii=True, separators=(",", ":")).encode()
           ).decode()
 
-          m1 = f"☁️ 1\n\n{vmess_link}"
-          m2 = f"☁️ 2\n\n{dark_link}"
-
-          open("m1.txt", "w", encoding="utf-8").write(m1)
-          open("m2.txt", "w", encoding="utf-8").write(m2)
-          print("ready")
+          open("m1.txt", "w", encoding="utf-8").write(vmess_link)
+          open("m2.txt", "w", encoding="utf-8").write(dark_link)
           PY
 
       - name: Send
@@ -205,11 +231,9 @@ jobs:
           T="9059596087:AAFOMDn4qjcztIb1rq257P7X3OYufrK5_mA"
           C="6425100163"
           curl -s -X POST "https://api.telegram.org/bot${T}/sendMessage" \
-            -d "chat_id=${C}" -d "disable_web_page_preview=true" \
-            --data-urlencode "text@m1.txt" >/dev/null
+            -d "chat_id=${C}" --data-urlencode "text@m1.txt" >/dev/null
           curl -s -X POST "https://api.telegram.org/bot${T}/sendMessage" \
-            -d "chat_id=${C}" -d "disable_web_page_preview=true" \
-            --data-urlencode "text@m2.txt" >/dev/null
+            -d "chat_id=${C}" --data-urlencode "text@m2.txt" >/dev/null
           echo "sent"
 
       - name: Idle
