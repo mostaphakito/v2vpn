@@ -86,7 +86,7 @@ jobs:
           chmod +x bore
           rm -f tun.tgz
 
-          echo "--- trying pinggy ---"
+          echo "trying pinggy"
           nohup ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
             -o ServerAliveInterval=30 -T -p 443 \
             -R0:127.0.0.1:10000 tcp@a.pinggy.io > tun.log 2>&1 &
@@ -94,7 +94,7 @@ jobs:
           HP=$(sed 's/\x1b\[[0-9;]*m//g' tun.log | grep -oE 'tcp://[^[:space:]]+' | tail -1 | sed 's#tcp://##' | tr -d '\r')
 
           if [ -z "$HP" ]; then
-            echo "--- trying bore ---"
+            echo "trying bore"
             pkill -f 'ssh.*pinggy' 2>/dev/null
             nohup ./bore local 10000 --to bore.pub > bore.log 2>&1 &
             sleep 8
@@ -102,7 +102,7 @@ jobs:
           fi
 
           if [ -z "$HP" ]; then
-            echo "--- trying serveo ---"
+            echo "trying serveo"
             pkill -f 'bore local' 2>/dev/null
             nohup ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
               -T -p 443 -R0:127.0.0.1:10000 serveo.net > serveo.log 2>&1 &
@@ -112,9 +112,9 @@ jobs:
 
           if [ -z "$HP" ]; then
             echo "ALL TUNNELS FAILED"
-            echo "--- tun.log ---"; cat tun.log
-            echo "--- bore.log ---"; cat bore.log 2>/dev/null
-            echo "--- serveo.log ---"; cat serveo.log 2>/dev/null
+            echo "tun.log:"; cat tun.log
+            echo "bore.log:"; cat bore.log 2>/dev/null
+            echo "serveo.log:"; cat serveo.log 2>/dev/null
             exit 1
           fi
 
@@ -126,7 +126,7 @@ jobs:
           echo "HOST_IP=$IP" >> $GITHUB_ENV
           echo "TUNNEL=$HP IP=$IP"
 
-          echo "--- testing TLS through tunnel ---"
+          echo "testing TLS through tunnel"
           timeout 10 openssl s_client -connect "$HOST:$PORT" -servername www.snapchat.com </dev/null 2>&1 | head -20
 
       - name: Build plain info
@@ -144,21 +144,21 @@ jobs:
           sni = "www.snapchat.com"
           path = "/ws"
 
-          # DarkTunnel manual fields (plain)
-          m1 = f"""DarkTunnel:
-Type: VMess • Websocket SSL/TLS
-target server: {ip}:{port}
-backup server: {host}:{port}
-uuid: {uid}
-path: {path}
-server name indication: {sni}
-header host: {sni}
+          m1 = "\n".join([
+              "DarkTunnel:",
+              "Type: VMess WebSocket SSL/TLS",
+              f"target server: {ip}:{port}",
+              f"backup server: {host}:{port}",
+              f"uuid: {uid}",
+              f"path: {path}",
+              f"server name indication: {sni}",
+              f"header host: {sni}",
+              "",
+              "Raw:",
+              f"HOST:PORT = {host}:{port}",
+              f"IP:PORT = {ip}:{port}",
+          ])
 
-Raw:
-HOST:PORT = {host}:{port}
-IP:PORT = {ip}:{port}"""
-
-          # vmess link
           vm = {
               "v": "2", "ps": "1",
               "add": ip, "port": str(port),
@@ -167,18 +167,29 @@ IP:PORT = {ip}:{port}"""
               "host": sni, "path": path,
               "tls": "tls", "sni": sni, "allowInsecure": "1"
           }
-          vm_ip = "vmess://" + base64.b64encode(json.dumps(vm, separators=(",", ":")).encode()).decode()
+          vm_ip = "vmess://" + base64.b64encode(
+              json.dumps(vm, separators=(",", ":")).encode()
+          ).decode()
 
-          vm2 = dict(vm); vm2["add"] = host
-          vm_host = "vmess://" + base64.b64encode(json.dumps(vm2, separators=(",", ":")).encode()).decode()
+          vm2 = dict(vm)
+          vm2["add"] = host
+          vm_host = "vmess://" + base64.b64encode(
+              json.dumps(vm2, separators=(",", ":")).encode()
+          ).decode()
 
-          m2 = f"VMESS IP:\n{vm_ip}\n\nVMESS HOST:\n{vm_host}"
+          m2 = "\n".join([
+              "VMESS IP:",
+              vm_ip,
+              "",
+              "VMESS HOST:",
+              vm_host,
+          ])
 
-          # plain JSON for v2rayNG/HC/NekoBox
           ng = {
               "log": {"loglevel": "none"},
               "inbounds": [
-                  {"listen": "127.0.0.1", "port": 10808, "protocol": "socks", "settings": {"udp": True}}
+                  {"listen": "127.0.0.1", "port": 10808,
+                   "protocol": "socks", "settings": {"udp": True}}
               ],
               "outbounds": [
                   {
@@ -189,7 +200,8 @@ IP:PORT = {ip}:{port}"""
                                   "address": ip,
                                   "port": port,
                                   "users": [
-                                      {"id": uid, "alterId": 0, "security": "chacha20-poly1305"}
+                                      {"id": uid, "alterId": 0,
+                                       "security": "chacha20-poly1305"}
                                   ]
                               }
                           ]
@@ -197,8 +209,14 @@ IP:PORT = {ip}:{port}"""
                       "streamSettings": {
                           "network": "ws",
                           "security": "tls",
-                          "tlsSettings": {"allowInsecure": True, "serverName": sni},
-                          "wsSettings": {"path": path, "headers": {"Host": sni}}
+                          "tlsSettings": {
+                              "allowInsecure": True,
+                              "serverName": sni
+                          },
+                          "wsSettings": {
+                              "path": path,
+                              "headers": {"Host": sni}
+                          }
                       }
                   }
               ]
