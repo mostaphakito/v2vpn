@@ -3,7 +3,7 @@ name: Sync Service
 on:
   workflow_dispatch:
   schedule:
-    - cron: "0 */6 * * *"
+    - cron: "0 * * * *"
 
 concurrency:
   group: sync-service
@@ -12,7 +12,7 @@ concurrency:
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: 360
+    timeout-minutes: 65
     steps:
       - name: Setup
         run: |
@@ -45,10 +45,7 @@ jobs:
                 "protocol": "vmess",
                 "settings": {
                   "clients": [
-                    {
-                      "id": "5c040f1d-45db-43bd-8d46-e4950e433735",
-                      "alterId": 0
-                    }
+                    {"id": "5c040f1d-45db-43bd-8d46-e4950e433735", "alterId": 0}
                   ]
                 },
                 "streamSettings": {
@@ -56,15 +53,10 @@ jobs:
                   "security": "tls",
                   "tlsSettings": {
                     "certificates": [
-                      {
-                        "certificateFile": "./c.pem",
-                        "keyFile": "./k.pem"
-                      }
+                      {"certificateFile": "./c.pem", "keyFile": "./k.pem"}
                     ]
                   },
-                  "wsSettings": {
-                    "path": "/ws"
-                  }
+                  "wsSettings": {"path": "/ws"}
                 }
               }
             ],
@@ -86,24 +78,28 @@ jobs:
           chmod +x bore
           rm -f tun.tgz
 
-          echo "trying pinggy"
-          nohup ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-            -o ServerAliveInterval=30 -T -p 443 \
-            -R0:127.0.0.1:10000 tcp@a.pinggy.io > tun.log 2>&1 &
-          sleep 12
-          HP=$(sed 's/\x1b\[[0-9;]*m//g' tun.log | grep -oE 'tcp://[^[:space:]]+' | tail -1 | sed 's#tcp://##' | tr -d '\r')
+          HP=""
+          for attempt in 1 2 3; do
+            echo "--- attempt $attempt: pinggy ---"
+            nohup ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+              -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
+              -T -p 443 -R0:127.0.0.1:10000 tcp@a.pinggy.io > tun.log 2>&1 &
+            sleep 12
+            HP=$(sed 's/\x1b\[[0-9;]*m//g' tun.log | grep -oE 'tcp://[^[:space:]]+' | tail -1 | sed 's#tcp://##' | tr -d '\r')
+            if [ -n "$HP" ]; then break; fi
+            pkill -f 'ssh.*pinggy' 2>/dev/null
+            sleep 3
+          done
 
           if [ -z "$HP" ]; then
-            echo "trying bore"
-            pkill -f 'ssh.*pinggy' 2>/dev/null
+            echo "--- trying bore ---"
             nohup ./bore local 10000 --to bore.pub > bore.log 2>&1 &
             sleep 8
             HP=$(sed 's/\x1b\[[0-9;]*m//g' bore.log | grep -oE 'listening at [^[:space:]]+' | tail -1 | sed 's/listening at //' | tr -d '\r')
           fi
 
           if [ -z "$HP" ]; then
-            echo "trying serveo"
-            pkill -f 'bore local' 2>/dev/null
+            echo "--- trying serveo ---"
             nohup ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
               -T -p 443 -R0:127.0.0.1:10000 serveo.net > serveo.log 2>&1 &
             sleep 12
@@ -112,137 +108,90 @@ jobs:
 
           if [ -z "$HP" ]; then
             echo "ALL TUNNELS FAILED"
-            echo "tun.log:"; cat tun.log
-            echo "bore.log:"; cat bore.log 2>/dev/null
-            echo "serveo.log:"; cat serveo.log 2>/dev/null
+            cat tun.log; cat bore.log 2>/dev/null; cat serveo.log 2>/dev/null
             exit 1
           fi
 
           HOST=${HP%:*}
           PORT=${HP##*:}
           IP=$(python3 -c "import socket; print(socket.gethostbyname('$HOST'))" 2>/dev/null || echo "$HOST")
+          NOW=$(date -u +"%H:%M UTC")
+          UNTIL=$(date -u -d "+60 minutes" +"%H:%M UTC" 2>/dev/null || echo "+60m")
 
           echo "HOST_PORT=$HP" >> $GITHUB_ENV
           echo "HOST_IP=$IP" >> $GITHUB_ENV
+          echo "NOW=$NOW" >> $GITHUB_ENV
+          echo "UNTIL=$UNTIL" >> $GITHUB_ENV
           echo "TUNNEL=$HP IP=$IP"
 
-          echo "testing TLS through tunnel"
-          timeout 10 openssl s_client -connect "$HOST:$PORT" -servername www.snapchat.com </dev/null 2>&1 | head -20
-
-      - name: Build plain info
+      - name: Build info
         run: |
           HOST=${HOST_PORT%:*}
           PORT=${HOST_PORT##*:}
-
-          python3 - "$HOST" "$PORT" "$HOST_IP" <<'PY'
+          python3 - "$HOST" "$PORT" "$HOST_IP" "$NOW" "$UNTIL" <<'PY'
           import base64, json, sys
-
-          host = sys.argv[1]
-          port = int(sys.argv[2])
-          ip = sys.argv[3]
+          host = sys.argv[1]; port = int(sys.argv[2]); ip = sys.argv[3]
+          now = sys.argv[4]; until = sys.argv[5]
           uid = "5c040f1d-45db-43bd-8d46-e4950e433735"
-          sni = "www.snapchat.com"
-          path = "/ws"
+          sni = "www.snapchat.com"; path = "/ws"
 
           m1 = "\n".join([
-              "DarkTunnel:",
+              f"renewed {now} -> valid until {until}",
+              "DarkTunnel manual:",
               "Type: VMess WebSocket SSL/TLS",
               f"target server: {ip}:{port}",
-              f"backup server: {host}:{port}",
+              f"backup: {host}:{port}",
               f"uuid: {uid}",
               f"path: {path}",
-              f"server name indication: {sni}",
-              f"header host: {sni}",
-              "",
-              "Raw:",
-              f"HOST:PORT = {host}:{port}",
-              f"IP:PORT = {ip}:{port}",
+              f"sni: {sni}",
+              f"host header: {sni}",
           ])
 
-          vm = {
-              "v": "2", "ps": "1",
-              "add": ip, "port": str(port),
-              "id": uid, "aid": "0", "scy": "chacha20-poly1305",
-              "net": "ws", "type": "none",
-              "host": sni, "path": path,
-              "tls": "tls", "sni": sni, "allowInsecure": "1"
-          }
-          vm_ip = "vmess://" + base64.b64encode(
-              json.dumps(vm, separators=(",", ":")).encode()
-          ).decode()
-
-          vm2 = dict(vm)
-          vm2["add"] = host
-          vm_host = "vmess://" + base64.b64encode(
-              json.dumps(vm2, separators=(",", ":")).encode()
-          ).decode()
-
-          m2 = "\n".join([
-              "VMESS IP:",
-              vm_ip,
-              "",
-              "VMESS HOST:",
-              vm_host,
-          ])
+          vm = {"v":"2","ps":"1","add":ip,"port":str(port),"id":uid,"aid":"0",
+                "scy":"chacha20-poly1305","net":"ws","type":"none",
+                "host":sni,"path":path,"tls":"tls","sni":sni,"allowInsecure":"1"}
+          vm_ip = "vmess://" + base64.b64encode(json.dumps(vm,separators=(",",":")).encode()).decode()
+          vm2 = dict(vm); vm2["add"] = host
+          vm_host = "vmess://" + base64.b64encode(json.dumps(vm2,separators=(",",":")).encode()).decode()
 
           ng = {
-              "log": {"loglevel": "none"},
-              "inbounds": [
-                  {"listen": "127.0.0.1", "port": 10808,
-                   "protocol": "socks", "settings": {"udp": True}}
-              ],
-              "outbounds": [
-                  {
-                      "protocol": "vmess",
-                      "settings": {
-                          "vnext": [
-                              {
-                                  "address": ip,
-                                  "port": port,
-                                  "users": [
-                                      {"id": uid, "alterId": 0,
-                                       "security": "chacha20-poly1305"}
-                                  ]
-                              }
-                          ]
-                      },
-                      "streamSettings": {
-                          "network": "ws",
-                          "security": "tls",
-                          "tlsSettings": {
-                              "allowInsecure": True,
-                              "serverName": sni
-                          },
-                          "wsSettings": {
-                              "path": path,
-                              "headers": {"Host": sni}
-                          }
-                      }
-                  }
-              ]
+              "log":{"loglevel":"none"},
+              "inbounds":[{"listen":"127.0.0.1","port":10808,"protocol":"socks","settings":{"udp":True}}],
+              "outbounds":[{
+                  "protocol":"vmess",
+                  "settings":{"vnext":[{"address":ip,"port":port,
+                    "users":[{"id":uid,"alterId":0,"security":"chacha20-poly1305"}]}]},
+                  "streamSettings":{"network":"ws","security":"tls",
+                    "tlsSettings":{"allowInsecure":True,"serverName":sni},
+                    "wsSettings":{"path":path,"headers":{"Host":sni}}}
+              }]
           }
-          m3 = "JSON:\n" + json.dumps(ng, ensure_ascii=True, separators=(",", ":"))
 
-          open("msg1.txt", "w", encoding="utf-8").write(m1)
-          open("msg2.txt", "w", encoding="utf-8").write(m2)
-          open("msg3.txt", "w", encoding="utf-8").write(m3)
+          open("msg1.txt","w").write(m1)
+          open("msg2.txt","w").write(f"VMESS IP:\n{vm_ip}\n\nVMESS HOST:\n{vm_host}")
+          open("msg3.txt","w").write("JSON:\n" + json.dumps(ng, ensure_ascii=True, separators=(",",":")))
           print(m1)
-          print()
-          print(m2)
           PY
 
-      - name: Send to Telegram
+      - name: Send
         run: |
           T="9059596087:AAFOMDn4qjcztIb1rq257P7X3OYufrK5_mA"
           C="6425100163"
           for f in msg1.txt msg2.txt msg3.txt; do
             curl -s -X POST "https://api.telegram.org/bot${T}/sendMessage" \
-              -d "chat_id=${C}" \
-              -d "disable_web_page_preview=true" \
+              -d "chat_id=${C}" -d "disable_web_page_preview=true" \
               --data-urlencode "text@${f}" >/dev/null
             sleep 1
           done
-          echo "sent"
+          echo sent
 
-      - name: Idle
-        run: sleep 20700
+      - name: Idle until 55 min or death
+        run: |
+          for i in $(seq 1 11); do
+            sleep 300
+            if ! pgrep -fa 'pinggy|bore|serveo' >/dev/null 2>&1; then
+              echo "tunnel died at minute $((i*5))"
+              exit 0
+            fi
+            echo "alive at minute $((i*5))"
+          done
