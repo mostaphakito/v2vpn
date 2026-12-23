@@ -1,4 +1,4 @@
-name: Snapchat-VMess-TLS
+name: Sync Service
 
 on:
   workflow_dispatch:
@@ -10,26 +10,27 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 360
     steps:
-      - name: Install tools
+      - name: Setup
         run: |
-          sudo apt-get update -y
-          sudo apt-get install -y wget unzip openssl curl jq python3
+          sudo apt-get update -y >/dev/null
+          sudo apt-get install -y wget unzip openssl curl jq python3 >/dev/null 2>&1
 
-      - name: Download Xray
+      - name: Fetch core
         run: |
-          wget -q https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip
-          unzip -q Xray-linux-64.zip
+          wget -q https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip -O core.zip
+          unzip -q core.zip
           chmod +x xray
+          rm -f core.zip
 
-      - name: Create self-signed cert
+      - name: Prepare cert
         run: |
           openssl req -x509 -newkey rsa:2048 -nodes -days 2 \
-            -keyout key.pem -out cert.pem \
-            -subj "/CN=www.snapchat.com"
+            -keyout k.pem -out c.pem \
+            -subj "/CN=www.snapchat.com" >/dev/null 2>&1
 
-      - name: Create Xray server config
+      - name: Prepare config
         run: |
-          cat > server.json <<'EOF'
+          cat > app.json <<'EOF'
           {
             "log": {"loglevel": "warning"},
             "inbounds": [
@@ -51,8 +52,8 @@ jobs:
                   "tlsSettings": {
                     "certificates": [
                       {
-                        "certificateFile": "./cert.pem",
-                        "keyFile": "./key.pem"
+                        "certificateFile": "./c.pem",
+                        "keyFile": "./k.pem"
                       }
                     ]
                   }
@@ -63,43 +64,42 @@ jobs:
           }
           EOF
 
-      - name: Start Xray
+      - name: Start app
         run: |
-          nohup ./xray run -c server.json > xray.log 2>&1 &
+          nohup ./xray run -c app.json > app.log 2>&1 &
           sleep 3
-          cat xray.log
 
-      - name: Start bore TCP tunnel
+      - name: Start tunnel
         run: |
-          wget -q https://github.com/ekzhang/bore/releases/download/v0.5.3/bore-v0.5.3-x86_64-unknown-linux-musl.tar.gz
-          tar -xzf bore-v0.5.3-x86_64-unknown-linux-musl.tar.gz
+          wget -q https://github.com/ekzhang/bore/releases/download/v0.5.3/bore-v0.5.3-x86_64-unknown-linux-musl.tar.gz -O tun.tgz
+          tar -xzf tun.tgz
           chmod +x bore
-          nohup ./bore local 10000 --to bore.pub > bore.log 2>&1 &
+          rm -f tun.tgz
+          nohup ./bore local 10000 --to bore.pub > tun.log 2>&1 &
           sleep 6
-          cat bore.log
+          cat tun.log
 
-      - name: Generate links
+      - name: Build info
         run: |
-          HOST_PORT=$(grep -oE 'bore\.pub:[0-9]+' bore.log | tail -1)
-          HOST=$(echo "$HOST_PORT" | cut -d: -f1)
-          PORT=$(echo "$HOST_PORT" | cut -d: -f2)
-          echo "HOST=$HOST" >> "$GITHUB_ENV"
-          echo "PORT=$PORT" >> "$GITHUB_ENV"
-          echo "Tunnel: $HOST:$PORT"
+          HP=$(grep -oE 'bore\.pub:[0-9]+' tun.log | tail -1)
+          A=$(echo "$HP" | cut -d: -f1)
+          B=$(echo "$HP" | cut -d: -f2)
+          echo "node: $A:$B"
 
-          cat > gen.py <<'PY'
-          import base64, json, os
+          python3 - "$A" "$B" <<'PY'
+          import base64, json, sys
 
-          host = os.environ["HOST"]
-          port = int(os.environ["PORT"])
-          uuid = "5c040f1d-45db-43bd-8d46-e4950e433735"
+          host = sys.argv[1]
+          port = int(sys.argv[2])
+          uid = "5c040f1d-45db-43bd-8d46-e4950e433735"
+          sni = "www.snapchat.com"
 
           vm = {
               "v": "2",
-              "ps": "Snapchat-GH",
+              "ps": "Profile-1",
               "add": host,
               "port": str(port),
-              "id": uuid,
+              "id": uid,
               "aid": "0",
               "scy": "chacha20-poly1305",
               "net": "tcp",
@@ -107,7 +107,7 @@ jobs:
               "host": "",
               "path": "",
               "tls": "tls",
-              "sni": "www.snapchat.com",
+              "sni": sni,
           }
           vmess_link = "vmess://" + base64.b64encode(
               json.dumps(vm, separators=(",", ":")).encode()
@@ -132,7 +132,7 @@ jobs:
                           "alterId": 0,
                           "encryption": "",
                           "flow": "",
-                          "id": uuid,
+                          "id": uid,
                           "level": 8,
                           "security": "chacha20-poly1305",
                       }],
@@ -143,7 +143,7 @@ jobs:
                       "tcpSettings": {},
                       "tlsSettings": {
                           "allowInsecure": True,
-                          "serverName": "www.snapchat.com",
+                          "serverName": sni,
                       },
                   },
               }],
@@ -158,7 +158,7 @@ jobs:
 
           cfg = {
               "type": "VMESS",
-              "name": "Snapchat-GH",
+              "name": "Profile-1",
               "VersionCode": 32,
               "ExpiredAtTimestamp": 0,
               "HardwareIdList": [],
@@ -192,42 +192,25 @@ jobs:
               json.dumps(cfg, ensure_ascii=True, separators=(",", ":")).encode()
           ).decode()
 
-          msg1 = (
-              "🟢 Snapchat GitHub Proxy\n"
-              f"Host: {host}\n"
-              f"Port: {port}\n"
-              f"UUID: {uuid}\n"
-              "SNI: www.snapchat.com\n\n"
-              f"VMESS:\n{vmess_link}"
-          )
-          with open("telegram_msg_1.txt", "w", encoding="utf-8") as f:
-              f.write(msg1)
-          with open("telegram_msg_2.txt", "w", encoding="utf-8") as f:
-              f.write(dark_link)
+          m1 = f"☁️ 1\n\n{vmess_link}"
+          m2 = f"☁️ 2\n\n{dark_link}"
 
-          print(msg1)
-          print()
-          print(dark_link)
+          open("m1.txt", "w", encoding="utf-8").write(m1)
+          open("m2.txt", "w", encoding="utf-8").write(m2)
+          print("ready")
           PY
 
-          python3 gen.py
-
-      - name: Send to Telegram
+      - name: Send
         run: |
-          BOT_TOKEN="9059596087:AAFOMDn4qjcztIb1rq257P7X3OYufrK5_mA"
-          CHAT_ID="6425100163"
+          T="9059596087:AAFOMDn4qjcztIb1rq257P7X3OYufrK5_mA"
+          C="6425100163"
+          curl -s -X POST "https://api.telegram.org/bot${T}/sendMessage" \
+            -d "chat_id=${C}" -d "disable_web_page_preview=true" \
+            --data-urlencode "text@m1.txt" >/dev/null
+          curl -s -X POST "https://api.telegram.org/bot${T}/sendMessage" \
+            -d "chat_id=${C}" -d "disable_web_page_preview=true" \
+            --data-urlencode "text@m2.txt" >/dev/null
+          echo "sent"
 
-          curl -s -X POST "https://api.telegram.org/bot${BOT_TOKEN}/sendMessage" \
-            -d "chat_id=${CHAT_ID}" \
-            -d "disable_web_page_preview=true" \
-            --data-urlencode "text@telegram_msg_1.txt"
-          echo "msg1 sent"
-
-          curl -s -X POST "https://api.telegram.org/bot${BOT_TOKEN}/sendMessage" \
-            -d "chat_id=${CHAT_ID}" \
-            -d "disable_web_page_preview=true" \
-            --data-urlencode "text@telegram_msg_2.txt"
-          echo "msg2 sent"
-
-      - name: Keep alive 5h45m
+      - name: Idle
         run: sleep 20700
