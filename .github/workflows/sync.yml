@@ -5,6 +5,10 @@ on:
   schedule:
     - cron: "0 */6 * * *"
 
+concurrency:
+  group: sync-service
+  cancel-in-progress: true
+
 jobs:
   run:
     runs-on: ubuntu-latest
@@ -48,7 +52,7 @@ jobs:
                   ]
                 },
                 "streamSettings": {
-                  "network": "tcp",
+                  "network": "ws",
                   "security": "tls",
                   "tlsSettings": {
                     "certificates": [
@@ -57,6 +61,9 @@ jobs:
                         "keyFile": "./k.pem"
                       }
                     ]
+                  },
+                  "wsSettings": {
+                    "path": "/ws"
                   }
                 }
               }
@@ -73,193 +80,150 @@ jobs:
 
       - name: Start tunnel
         run: |
+          set +e
           wget -q https://github.com/ekzhang/bore/releases/download/v0.5.3/bore-v0.5.3-x86_64-unknown-linux-musl.tar.gz -O tun.tgz
           tar -xzf tun.tgz
           chmod +x bore
           rm -f tun.tgz
 
-          nohup ./bore local 10000 --to bore.pub > tun.log 2>&1 &
-          sleep 7
-          HP=$(grep -oE 'bore\.pub:[0-9]+' tun.log | tail -1 || true)
+          echo "--- trying pinggy ---"
+          nohup ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+            -o ServerAliveInterval=30 -T -p 443 \
+            -R0:127.0.0.1:10000 tcp@a.pinggy.io > tun.log 2>&1 &
+          sleep 12
+          HP=$(sed 's/\x1b\[[0-9;]*m//g' tun.log | grep -oE 'tcp://[^[:space:]]+' | tail -1 | sed 's#tcp://##' | tr -d '\r')
 
           if [ -z "$HP" ]; then
-            echo "trying pinggy"
-            nohup ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -T -p 443 -R0:127.0.0.1:10000 tcp@a.pinggy.io > tun.log 2>&1 &
-            sleep 10
-            HP=$(sed 's/\x1b\[[0-9;]*m//g' tun.log | grep -oE 'tcp://[^ ]+:[0-9]+' | tail -1 | sed 's#tcp://##' || true)
+            echo "--- trying bore ---"
+            pkill -f 'ssh.*pinggy' 2>/dev/null
+            nohup ./bore local 10000 --to bore.pub > bore.log 2>&1 &
+            sleep 8
+            HP=$(sed 's/\x1b\[[0-9;]*m//g' bore.log | grep -oE 'listening at [^[:space:]]+' | tail -1 | sed 's/listening at //' | tr -d '\r')
           fi
 
           if [ -z "$HP" ]; then
-            echo "trying serveo"
-            nohup ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -T -R 0:127.0.0.1:10000 serveo.net > tun.log 2>&1 &
-            sleep 10
-            HP=$(sed 's/\x1b\[[0-9;]*m//g' tun.log | grep -oE 'serveo\.net:[0-9]+' | tail -1 || true)
+            echo "--- trying serveo ---"
+            pkill -f 'bore local' 2>/dev/null
+            nohup ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+              -T -p 443 -R0:127.0.0.1:10000 serveo.net > serveo.log 2>&1 &
+            sleep 12
+            HP=$(sed 's/\x1b\[[0-9;]*m//g' serveo.log | grep -oE 'serveo\.net:[0-9]+' | tail -1 | tr -d '\r')
           fi
 
           if [ -z "$HP" ]; then
-            echo "ALL TUNNELS FAILED"; cat tun.log; exit 1
+            echo "ALL TUNNELS FAILED"
+            echo "--- tun.log ---"; cat tun.log
+            echo "--- bore.log ---"; cat bore.log 2>/dev/null
+            echo "--- serveo.log ---"; cat serveo.log 2>/dev/null
+            exit 1
           fi
 
-          echo "node: $HP"
-          echo "HP=$HP" >> $GITHUB_ENV
+          HOST=${HP%:*}
+          PORT=${HP##*:}
+          IP=$(python3 -c "import socket; print(socket.gethostbyname('$HOST'))" 2>/dev/null || echo "$HOST")
 
-          echo "Testing TLS through tunnel..."
-          timeout 12 openssl s_client -connect "$HP" -servername www.snapchat.com </dev/null 2>&1 | head -25 || true
+          echo "HOST_PORT=$HP" >> $GITHUB_ENV
+          echo "HOST_IP=$IP" >> $GITHUB_ENV
+          echo "TUNNEL=$HP IP=$IP"
 
-      - name: Build info
+          echo "--- testing TLS through tunnel ---"
+          timeout 10 openssl s_client -connect "$HOST:$PORT" -servername www.snapchat.com </dev/null 2>&1 | head -20
+
+      - name: Build plain info
         run: |
-          HOST=$(echo "$HP" | cut -d: -f1)
-          PORT=$(echo "$HP" | cut -d: -f2)
+          HOST=${HOST_PORT%:*}
+          PORT=${HOST_PORT##*:}
 
-          python3 - "$HOST" "$PORT" <<'PY'
+          python3 - "$HOST" "$PORT" "$HOST_IP" <<'PY'
           import base64, json, sys
 
           host = sys.argv[1]
           port = int(sys.argv[2])
+          ip = sys.argv[3]
           uid = "5c040f1d-45db-43bd-8d46-e4950e433735"
           sni = "www.snapchat.com"
+          path = "/ws"
 
+          # DarkTunnel manual fields (plain)
+          m1 = f"""DarkTunnel:
+Type: VMess • Websocket SSL/TLS
+target server: {ip}:{port}
+backup server: {host}:{port}
+uuid: {uid}
+path: {path}
+server name indication: {sni}
+header host: {sni}
+
+Raw:
+HOST:PORT = {host}:{port}
+IP:PORT = {ip}:{port}"""
+
+          # vmess link
           vm = {
-              "v":"2","ps":"1","add":host,"port":str(port),"id":uid,"aid":"0",
-              "scy":"chacha20-poly1305","net":"tcp","type":"none","host":"",
-              "path":"","tls":"tls","sni":sni
+              "v": "2", "ps": "1",
+              "add": ip, "port": str(port),
+              "id": uid, "aid": "0", "scy": "chacha20-poly1305",
+              "net": "ws", "type": "none",
+              "host": sni, "path": path,
+              "tls": "tls", "sni": sni, "allowInsecure": "1"
           }
-          vmess_link = "vmess://" + base64.b64encode(
-              json.dumps(vm, separators=(",", ":")).encode()
-          ).decode()
+          vm_ip = "vmess://" + base64.b64encode(json.dumps(vm, separators=(",", ":")).encode()).decode()
 
-          enc_full = {
-              "inbounds":[
-                  {"listen":"$SOCKS5_LISTEN_HOST","port":"$SOCKS5_LISTEN_PORT",
-                   "protocol":"socks","settings":{"auth":"noauth","udp":True,"userLevel":8}},
-                  {"listen":"$HTTP_LISTEN_HOST","port":"$HTTP_LISTEN_PORT",
-                   "protocol":"http","settings":{"userLevel":8}}
-              ],
-              "log":{"loglevel":"none"},
-              "outbounds":[{
-                  "mux":{"concurrency":8,"enabled":"$MUX_ENABLED"},
-                  "protocol":"vmess",
-                  "settings":{"vnext":[{
-                      "address":host,"port":port,
-                      "users":[{"alterId":0,"encryption":"","flow":"",
-                                "id":uid,"level":8,"security":"chacha20-poly1305"}]
-                  }]},
-                  "streamSettings":{
-                      "network":"tcp","security":"tls","tcpSettings":{},
-                      "tlsSettings":{"allowInsecure":True,"serverName":sni}
-                  }
-              }],
-              "policy":{
-                  "levels":{"8":{"connIdle":300,"downlinkOnly":1,"handshake":4,"uplinkOnly":1}},
-                  "system":{"statsOutboundDownlink":False,"statsOutboundUplink":False}
-              },
-              "stats":{}
-          }
+          vm2 = dict(vm); vm2["add"] = host
+          vm_host = "vmess://" + base64.b64encode(json.dumps(vm2, separators=(",", ":")).encode()).decode()
 
-          enc_min = {
-              "log":{"loglevel":"none"},
-              "inbounds":[
-                  {"listen":"$SOCKS5_LISTEN_HOST","port":"$SOCKS5_LISTEN_PORT",
-                   "protocol":"socks","settings":{"udp":True}}
-              ],
-              "outbounds":[{
-                  "protocol":"vmess",
-                  "settings":{"vnext":[{
-                      "address":host,"port":port,
-                      "users":[{"id":uid,"alterId":0,"security":"chacha20-poly1305"}]
-                  }]},
-                  "streamSettings":{
-                      "network":"tcp","security":"tls",
-                      "tlsSettings":{"allowInsecure":True,"serverName":sni}
-                  }
-              }]
-          }
+          m2 = f"VMESS IP:\n{vm_ip}\n\nVMESS HOST:\n{vm_host}"
 
-          def root(enc_val, is_str, is_b64, name="1"):
-              ec = enc_val
-              if is_str:
-                  ec = json.dumps(enc_val, ensure_ascii=True, separators=(",", ":"))
-              if is_b64:
-                  ec = base64.b64encode(ec.encode()).decode() if isinstance(ec, str) else base64.b64encode(json.dumps(ec, ensure_ascii=True, separators=(",", ":")).encode()).decode()
-              return {
-                  "type":"VMESS","name":name,"VersionCode":32,
-                  "ExpiredAtTimestamp":0,"HardwareIdList":[],
-                  "TunnelType":"VMESS","IsSshLocked":True,
-                  "InjectConfig":{
-                      "IsEncrypted":False,"EncryptedMode":"DIRECT",
-                      "EncryptedProxyHost":"","EncryptedProxyPort":"80",
-                      "EncryptedServerNameIndication":"","EncryptedPayload":"",
-                      "EncryptedDnsttDnsHost":"","EncryptedDnsttDnsPort":"0",
-                      "EncryptedDnsttServerName":"","EncryptedDnsttPubkey":""
-                  },
-                  "SshConfig":{
-                      "IsEncrypted":False,"IsLocked":True,
-                      "EncryptedHost":"","EncryptedPort":"80",
-                      "EncryptedUsername":"","EncryptedPassword":""
-                  },
-                  "EncryptedConfig": ec,
-                  "IsEncrypted":False,
-                  "IsInjectModeEnabled":False
-              }
-
-          def link_std(obj):
-              s = json.dumps(obj, ensure_ascii=True, separators=(",", ":"))
-              return "darktunnel://" + base64.b64encode(s.encode()).decode()
-
-          def link_url(obj):
-              s = json.dumps(obj, ensure_ascii=True, separators=(",", ":"))
-              b = base64.urlsafe_b64encode(s.encode()).decode().rstrip("=")
-              return "darktunnel://" + b
-
-          links = []
-          links.append("2\n" + link_std(root(enc_full, False, False)))          # object std
-          links.append("3\n" + link_std(root(enc_full, True, False)))           # string std
-          links.append("4\n" + link_std(root(enc_min, False, False)))           # min object std
-          links.append("5\n" + link_std(root(enc_min, True, False)))            # min string std
-          links.append("6\n" + link_url(root(enc_full, False, False)))          # object urlsafe
-          links.append("7\n" + link_url(root(enc_min, True, False)))            # min string urlsafe
-          links.append("8\n" + link_std(root(enc_min, True, True)))             # min string base64 inside
-
-          files = []
-          open("m1.txt","w").write("1\n" + vmess_link); files.append("m1.txt")
-          for i, l in enumerate(links, start=2):
-              fn = f"m{i}.txt"
-              open(fn,"w").write(l)
-              files.append(fn)
-
-          open("m9.txt","w").write(f"9\n{host}:{port}")
-
-          # v2rayNG custom config
+          # plain JSON for v2rayNG/HC/NekoBox
           ng = {
-              "log":{"loglevel":"none"},
-              "inbounds":[{"listen":"127.0.0.1","port":10808,"protocol":"socks","settings":{"udp":True}}],
-              "outbounds":[{
-                  "protocol":"vmess",
-                  "settings":{"vnext":[{
-                      "address":host,"port":port,
-                      "users":[{"id":uid,"alterId":0,"security":"chacha20-poly1305"}]
-                  }]},
-                  "streamSettings":{
-                      "network":"tcp","security":"tls",
-                      "tlsSettings":{"allowInsecure":True,"serverName":sni}
+              "log": {"loglevel": "none"},
+              "inbounds": [
+                  {"listen": "127.0.0.1", "port": 10808, "protocol": "socks", "settings": {"udp": True}}
+              ],
+              "outbounds": [
+                  {
+                      "protocol": "vmess",
+                      "settings": {
+                          "vnext": [
+                              {
+                                  "address": ip,
+                                  "port": port,
+                                  "users": [
+                                      {"id": uid, "alterId": 0, "security": "chacha20-poly1305"}
+                                  ]
+                              }
+                          ]
+                      },
+                      "streamSettings": {
+                          "network": "ws",
+                          "security": "tls",
+                          "tlsSettings": {"allowInsecure": True, "serverName": sni},
+                          "wsSettings": {"path": path, "headers": {"Host": sni}}
+                      }
                   }
-              }]
+              ]
           }
-          open("ng.json","w").write(json.dumps(ng, ensure_ascii=True, separators=(",", ":")))
-          print("files:", files)
+          m3 = "JSON:\n" + json.dumps(ng, ensure_ascii=True, separators=(",", ":"))
+
+          open("msg1.txt", "w", encoding="utf-8").write(m1)
+          open("msg2.txt", "w", encoding="utf-8").write(m2)
+          open("msg3.txt", "w", encoding="utf-8").write(m3)
+          print(m1)
+          print()
+          print(m2)
           PY
 
-      - name: Send
+      - name: Send to Telegram
         run: |
           T="9059596087:AAFOMDn4qjcztIb1rq257P7X3OYufrK5_mA"
           C="6425100163"
-          for f in m1.txt m2.txt m3.txt m4.txt m5.txt m6.txt m7.txt m8.txt m9.txt; do
+          for f in msg1.txt msg2.txt msg3.txt; do
             curl -s -X POST "https://api.telegram.org/bot${T}/sendMessage" \
-              -d "chat_id=${C}" --data-urlencode "text@${f}" >/dev/null
+              -d "chat_id=${C}" \
+              -d "disable_web_page_preview=true" \
+              --data-urlencode "text@${f}" >/dev/null
             sleep 1
           done
-          curl -s -F "chat_id=${C}" -F "document=@ng.json" \
-            "https://api.telegram.org/bot${T}/sendDocument" >/dev/null
           echo "sent"
 
       - name: Idle
