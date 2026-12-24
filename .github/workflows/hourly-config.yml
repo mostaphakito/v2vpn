@@ -1,0 +1,301 @@
+name: Hourly Config
+
+on:
+  workflow_dispatch:
+    inputs:
+      sni:
+        description: 'SNI host'
+        required: false
+        default: ''
+      protocol:
+        description: 'vmess or vless'
+        required: false
+        default: ''
+      network:
+        description: 'ws or tcp'
+        required: false
+        default: ''
+      quota:
+        description: 'Quota per hour'
+        required: false
+        default: ''
+      override:
+        description: 'Use inputs (true) or read settings file (false)'
+        required: false
+        default: 'false'
+  schedule:
+    - cron: "2 * * * *"
+
+concurrency:
+  group: hourly-config
+  cancel-in-progress: true
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Read settings
+        id: cfg
+        run: |
+          if [ "${{ inputs.override }}" = "true" ]; then
+            SNI="${{ inputs.sni }}"
+            PROTO="${{ inputs.protocol }}"
+            NET="${{ inputs.network }}"
+            QUOTA="${{ inputs.quota }}"
+            ENABLED="true"
+          else
+            SNI=$(jq -r .sni bot/config_settings.json 2>/dev/null || echo "www.snapchat.com")
+            PROTO=$(jq -r .protocol bot/config_settings.json 2>/dev/null || echo "vmess")
+            NET=$(jq -r .network bot/config_settings.json 2>/dev/null || echo "ws")
+            QUOTA=$(jq -r .quota bot/config_settings.json 2>/dev/null || echo "15")
+            ENABLED=$(jq -r .enabled bot/config_settings.json 2>/dev/null || echo "true")
+          fi
+          if [ "$ENABLED" != "true" ]; then
+            echo "DISABLED_BY_SETTINGS=true" >> $GITHUB_OUTPUT
+            echo "الجولة معطّلة من الإعدادات."
+            exit 0
+          fi
+          echo "SNI=$SNI" >> $GITHUB_OUTPUT
+          echo "PROTO=$PROTO" >> $GITHUB_OUTPUT
+          echo "NET=$NET" >> $GITHUB_OUTPUT
+          echo "QUOTA=$QUOTA" >> $GITHUB_OUTPUT
+          echo "SNI=$SNI PROTO=$PROTO NET=$NET QUOTA=$QUOTA"
+
+      - name: Abort if disabled
+        if: steps.cfg.outputs.DISABLED_BY_SETTINGS == 'true'
+        run: exit 0
+
+      - name: Setup
+        run: |
+          sudo apt-get update -y >/dev/null
+          sudo apt-get install -y wget unzip openssl curl python3 openssh-client jq >/dev/null 2>&1
+
+      - name: Fetch Xray
+        run: |
+          wget -q https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip -O core.zip
+          unzip -q core.zip
+          chmod +x xray
+          rm -f core.zip
+
+      - name: Build server config
+        env:
+          PROTO: ${{ steps.cfg.outputs.PROTO }}
+          NET: ${{ steps.cfg.outputs.NET }}
+          SNI: ${{ steps.cfg.outputs.SNI }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          proto = os.environ["PROTO"].strip().lower()
+          net = os.environ["NET"].strip().lower()
+          sni = os.environ["SNI"].strip()
+          uid = "5c040f1d-45db-43bd-8d46-e4950e433735"
+          path = "/ws"
+
+          if proto == "vless":
+              inb_settings = {"clients": [{"id": uid}], "decryption": "none"}
+              protocol = "vless"
+          else:
+              inb_settings = {"clients": [{"id": uid, "alterId": 0}]}
+              protocol = "vmess"
+
+          if net == "tcp":
+              stream = {
+                  "network": "tcp",
+                  "security": "tls",
+                  "tlsSettings": {"certificates": [{"certificateFile": "./c.pem", "keyFile": "./k.pem"}]}
+              }
+          else:
+              stream = {
+                  "network": "ws",
+                  "security": "tls",
+                  "tlsSettings": {"certificates": [{"certificateFile": "./c.pem", "keyFile": "./k.pem"}]},
+                  "wsSettings": {"path": path}
+              }
+
+          cfg = {
+              "log": {"loglevel": "warning"},
+              "inbounds": [{
+                  "listen": "127.0.0.1",
+                  "port": 10000,
+                  "protocol": protocol,
+                  "settings": inb_settings,
+                  "streamSettings": stream
+              }],
+              "outbounds": [{"protocol": "freedom"}]
+          }
+          open("app.json", "w").write(json.dumps(cfg, indent=2))
+          print(json.dumps(cfg, indent=2)[:400])
+          PY
+
+      - name: Cert for SNI
+        env:
+          SNI: ${{ steps.cfg.outputs.SNI }}
+        run: |
+          openssl req -x509 -newkey rsa:2048 -nodes -days 2 \
+            -keyout k.pem -out c.pem \
+            -subj "/CN=${SNI}" \
+            -addext "subjectAltName=DNS:${SNI}" >/dev/null 2>&1
+
+      - name: Start Xray
+        run: |
+          nohup ./xray run -c app.json > app.log 2>&1 &
+          sleep 3
+          head -5 app.log
+
+      - name: Tunnel
+        run: |
+          set +e
+          wget -q https://github.com/ekzhang/bore/releases/download/v0.5.3/bore-v0.5.3-x86_64-unknown-linux-musl.tar.gz -O tun.tgz
+          tar -xzf tun.tgz 2>/dev/null
+          chmod +x bore 2>/dev/null
+          rm -f tun.tgz
+
+          HP=""
+          for i in 1 2 3; do
+            nohup ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+              -o ServerAliveInterval=15 -T -p 443 \
+              -R0:127.0.0.1:10000 tcp@a.pinggy.io > tun.log 2>&1 &
+            sleep 12
+            HP=$(sed 's/\x1b\[[0-9;]*m//g' tun.log | grep -oE 'tcp://[^[:space:]]+' | tail -1 | sed 's#tcp://##' | tr -d '\r')
+            [ -n "$HP" ] && break
+            pkill -f 'ssh.*pinggy' 2>/dev/null
+            sleep 3
+          done
+
+          if [ -z "$HP" ]; then
+            nohup ./bore local 10000 --to bore.pub > bore.log 2>&1 &
+            sleep 8
+            HP=$(sed 's/\x1b\[[0-9;]*m//g' bore.log | grep -oE 'listening at [^[:space:]]+' | tail -1 | sed 's/listening at //' | tr -d '\r')
+          fi
+
+          if [ -z "$HP" ]; then
+            nohup ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+              -T -p 443 -R0:127.0.0.1:10000 serveo.net > serveo.log 2>&1 &
+            sleep 12
+            HP=$(sed 's/\x1b\[[0-9;]*m//g' serveo.log | grep -oE 'serveo\.net:[0-9]+' | tail -1 | tr -d '\r')
+          fi
+
+          if [ -z "$HP" ]; then
+            echo "ALL TUNNELS FAILED"; exit 1
+          fi
+
+          HOST=${HP%:*}
+          PORT=${HP##*:}
+          IP=$(python3 -c "import socket; print(socket.gethostbyname('$HOST'))" 2>/dev/null || echo "$HOST")
+          echo "HOST=$HOST" >> $GITHUB_ENV
+          echo "PORT=$PORT" >> $GITHUB_ENV
+          echo "IP=$IP" >> $GITHUB_ENV
+          echo "NODE=$HP IP=$IP"
+
+      - name: Build file
+        env:
+          SNI: ${{ steps.cfg.outputs.SNI }}
+          PROTO: ${{ steps.cfg.outputs.PROTO }}
+          NET: ${{ steps.cfg.outputs.NET }}
+          QUOTA: ${{ steps.cfg.outputs.QUOTA }}
+          HOST: ${{ env.HOST }}
+          PORT: ${{ env.PORT }}
+          IP: ${{ env.IP }}
+        run: |
+          python3 - <<'PY'
+          import base64, json, os, urllib.parse
+          host = os.environ["HOST"]; port = int(os.environ["PORT"]); ip = os.environ["IP"]
+          sni = os.environ["SNI"]; proto = os.environ["PROTO"].lower(); net = os.environ["NET"].lower()
+          uid = "5c040f1d-45db-43bd-8d46-e4950e433735"
+          path = "/ws"
+
+          if proto == "vless":
+              v = urllib.parse.urlencode({
+                  "encryption":"none","type":net,"host":sni,"path":path,
+                  "security":"tls","sni":sni,"allowInsecure":"1"
+              })
+              link_ip = f"vless://{uid}@{ip}:{port}?{v}#1"
+              link_host = f"vless://{uid}@{host}:{port}?{v}#1"
+              out_user = {"id": uid, "encryption": "none", "flow": ""}
+              out_proto = "vless"
+              outbound = {
+                  "protocol":"vless",
+                  "settings":{"vnext":[{"address":ip,"port":port,"users":[out_user]}]},
+                  "streamSettings":{"network":net,"security":"tls",
+                    "tlsSettings":{"allowInsecure":True,"serverName":sni}}
+              }
+          else:
+              vm = {"v":"2","ps":"1","add":ip,"port":str(port),"id":uid,"aid":"0",
+                    "scy":"chacha20-poly1305","net":net,"type":"none",
+                    "host":sni,"path":path,"tls":"tls","sni":sni,"allowInsecure":"1"}
+              link_ip = "vmess://" + base64.b64encode(json.dumps(vm,separators=(",",":")).encode()).decode()
+              vm2 = dict(vm); vm2["add"] = host
+              link_host = "vmess://" + base64.b64encode(json.dumps(vm2,separators=(",",":")).encode()).decode()
+              out_user = {"id":uid,"alterId":0,"security":"chacha20-poly1305"}
+              out_proto = "vmess"
+              outbound = {
+                  "protocol":"vmess",
+                  "settings":{"vnext":[{"address":ip,"port":port,"users":[out_user]}]},
+                  "streamSettings":{"network":net,"security":"tls",
+                    "tlsSettings":{"allowInsecure":True,"serverName":sni}}
+              }
+
+          if net == "tcp":
+              outbound["streamSettings"]["tcpSettings"] = {}
+          else:
+              outbound["streamSettings"]["wsSettings"] = {"path": path, "headers": {"Host": sni}}
+
+          ng = {"log":{"loglevel":"none"},
+                "inbounds":[{"listen":"127.0.0.1","port":10808,"protocol":"socks","settings":{"udp":True}}],
+                "outbounds":[outbound]}
+
+          content = f"""Snapchat Config ({proto.upper()}/{net.upper()})
+SNI: {sni}
+صالح لهذه الساعة فقط | لا تشاركه مع أحد
+
+=== link IP ===
+{link_ip}
+
+=== link HOST ===
+{link_host}
+
+=== DarkTunnel manual ===
+Type: {out_proto.upper()} {"WebSocket" if net=="ws" else "TCP"} SSL/TLS
+target server: {ip}:{port}
+backup: {host}:{port}
+uuid: {uid}
+path: {path if net=="ws" else "(فارغ)"}
+server name indication: {sni}
+header host: {sni}
+
+=== v2rayNG JSON ===
+{json.dumps(ng, ensure_ascii=True, separators=(",",":"))}
+"""
+          open("config.txt","w",encoding="utf-8").write(content)
+          print(content[:600])
+          PY
+
+      - name: Send to bot
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          ADMIN_ID: ${{ secrets.ADMIN_ID }}
+          SNI: ${{ steps.cfg.outputs.SNI }}
+          PROTO: ${{ steps.cfg.outputs.PROTO }}
+          NET: ${{ steps.cfg.outputs.NET }}
+          QUOTA: ${{ steps.cfg.outputs.QUOTA }}
+        run: |
+          HOUR=$(date -u +%Y%m%d%H)
+          CAPTION=$(python3 -c "import json,os; print(json.dumps({'hour':'$HOUR','quota':int(os.environ['QUOTA']),'sni':os.environ['SNI'],'proto':os.environ['PROTO'],'net':os.environ['NET']}))")
+          curl -s -F "chat_id=${ADMIN_ID}" \
+               -F "document=@config.txt" \
+               -F "caption=${CAPTION}" \
+               "https://api.telegram.org/bot${BOT_TOKEN}/sendDocument" >/dev/null
+          echo "sent hour ${HOUR}"
+
+      - name: Keep alive
+        run: |
+          for i in $(seq 1 12); do
+            sleep 280
+            if ! pgrep -fa 'pinggy|bore|serveo' >/dev/null 2>&1; then
+              echo "tunnel died at iter $i"; exit 0
+            fi
+          done
