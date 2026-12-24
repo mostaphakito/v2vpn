@@ -1,0 +1,14 @@
+{
+  "sni": "www.snapchat.com",
+  "protocol": "vmess",
+  "network": "ws",
+  "quota": 15,
+  "uuid": "5c040f1d-45db-43bd-8d46-e4950e433735",
+  "path": "/ws",
+  "enabled": true,
+  "inject_enabled": false,
+  "inject_host": "",
+  "inject_port": "",
+  "inject_payload": "",
+  "updated_at": "2026-12-25T00:00:00"
+}
