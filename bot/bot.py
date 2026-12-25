@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import os
+import shutil
 import sqlite3
 import subprocess
 from datetime import datetime, timedelta
@@ -30,8 +31,23 @@ GH_PAT = os.getenv("GH_PAT", "")
 GH_REPO = os.getenv("GH_REPO", "")
 
 BOT_USERNAME = None
-REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SETTINGS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config_settings.json")
+BOT_DIR = os.path.dirname(os.path.abspath(__file__))
+REPO_ROOT = os.path.dirname(BOT_DIR)
+SETTINGS_PATH = os.path.join(BOT_DIR, "config_settings.json")
+
+# SQLite in /tmp to survive git pull --rebase that rewrites bot/bot.db
+DB_REPO = os.path.join(BOT_DIR, "bot.db")
+DB_LIVE = "/tmp/bot_live.db"
+
+if not os.path.exists(DB_LIVE) and os.path.exists(DB_REPO):
+    try:
+        shutil.copy2(DB_REPO, DB_LIVE)
+        logging.info("seeded live DB from repo")
+    except Exception as e:
+        logging.warning(f"seed db failed: {e}")
+
+db = sqlite3.connect(DB_LIVE, check_same_thread=False)
+db.row_factory = sqlite3.Row
 
 CAMPAIGN_TEXT_BASE = (
     "📣 تفاعل وروني تفاعلكم\n"
@@ -41,6 +57,7 @@ CAMPAIGN_TEXT_BASE = (
 SNI_PRESETS = [
     ("📸 سناب", "www.snapchat.com"),
     ("📺 يوتيوب", "www.youtube.com"),
+    ("▶️ yt4.ggpht", "yt4.ggpht.com"),
     ("🔍 غوغل", "www.google.com"),
     ("📘 فيسبوك", "www.facebook.com"),
     ("📷 انستغرام", "www.instagram.com"),
@@ -48,7 +65,6 @@ SNI_PRESETS = [
     ("🎵 تيك توك", "www.tiktok.com"),
     ("💬 واتساب", "web.whatsapp.com"),
     ("✈️ تيليجرام", "web.telegram.org"),
-    ("🐦 تويتر", "twitter.com"),
     ("✏️ آخر", "custom"),
 ]
 
@@ -70,9 +86,6 @@ bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTM
 dp = Dispatcher(storage=MemoryStorage())
 router = Router()
 dp.include_router(router)
-
-db = sqlite3.connect("bot.db", check_same_thread=False)
-db.row_factory = sqlite3.Row
 
 
 def now():
@@ -119,16 +132,6 @@ def save_settings(data):
     data["updated_at"] = now()
     with open(SETTINGS_PATH, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2, ensure_ascii=False)
-    if not GH_PAT or not GH_REPO:
-        return
-    try:
-        if os.path.isdir(os.path.join(REPO_ROOT, ".git")):
-            subprocess.run(["git", "add", "bot/config_settings.json"], cwd=REPO_ROOT, check=False, capture_output=True)
-            subprocess.run(["git", "commit", "-m", f"settings {now()}"], cwd=REPO_ROOT, check=False, capture_output=True)
-            subprocess.run(["git", "pull", "--rebase"], cwd=REPO_ROOT, check=False, capture_output=True)
-            subprocess.run(["git", "push"], cwd=REPO_ROOT, check=False, capture_output=True)
-    except Exception as e:
-        logging.warning(f"git settings push failed: {e}")
 
 
 # ==================== GitHub API ====================
@@ -162,23 +165,22 @@ async def github_trigger_hourly(override=False, sni=None, protocol=None, network
         return False, str(e)
 
 
-async def github_cancel_active():
+async def github_cancel_all():
     if not GH_PAT or not GH_REPO:
         return 0
-    url = f"https://api.github.com/repos/{GH_REPO}/actions/workflows/hourly-config.yml/runs?status=in_progress"
+    url = f"https://api.github.com/repos/{GH_REPO}/actions/workflows/hourly-config.yml/runs?status=in_progress&per_page=50"
     cancelled = 0
     try:
         async with aiohttp.ClientSession() as s:
             async with s.get(url, headers=gh_headers()) as r:
                 data = await r.json()
             for run in data.get("workflow_runs", []):
-                cid = run["id"]
-                cu = f"https://api.github.com/repos/{GH_REPO}/actions/runs/{cid}/cancel"
+                cu = f"https://api.github.com/repos/{GH_REPO}/actions/runs/{run['id']}/cancel"
                 async with s.post(cu, headers=gh_headers()) as cr:
                     if cr.status in (202, 204):
                         cancelled += 1
     except Exception as e:
-        logging.warning(f"cancel failed: {e}")
+        logging.warning(f"cancel all failed: {e}")
     return cancelled
 
 
@@ -304,11 +306,11 @@ def go_group_kb():
 
 def admin_kb():
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="⚙️ لوحة التحكم بالإعدادات", callback_data="ctl_menu")],
-        [InlineKeyboardButton(text="📊 حالة الحملة", callback_data="admin_status")],
-        [InlineKeyboardButton(text="🚀 تشغيل الآن", callback_data="ctl_trigger_now")],
-        [InlineKeyboardButton(text="🛑 إيقاف التشغيل الحالي", callback_data="ctl_stop")],
+        [InlineKeyboardButton(text="⚙️ الإعدادات", callback_data="ctl_menu")],
         [InlineKeyboardButton(text="📂 الملفات", callback_data="admin_files")],
+        [InlineKeyboardButton(text="📢 الحملات", callback_data="admin_campaigns")],
+        [InlineKeyboardButton(text="🚀 تشغيل الآن", callback_data="ctl_trigger_now")],
+        [InlineKeyboardButton(text="🛑 إيقاف كل التشغيلات", callback_data="ctl_stop_all")],
         [InlineKeyboardButton(text="👥 المستخدمون", callback_data="admin_users")],
         [InlineKeyboardButton(text="📈 إحصائيات", callback_data="admin_stats")],
     ])
@@ -316,8 +318,8 @@ def admin_kb():
 
 def ctl_menu_kb():
     s = load_settings()
-    en = "✅ مفعل" if s["enabled"] else "❌ معطل"
-    inj = "✅ مفعل" if s["inject_enabled"] else "❌ معطل"
+    en = "✅" if s["enabled"] else "❌"
+    inj = "✅" if s["inject_enabled"] else "❌"
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text=f"🎯 SNI: {s['sni']}", callback_data="ctl_sni_menu")],
         [InlineKeyboardButton(text=f"🔧 البروتوكول: {s['protocol'].upper()}", callback_data="ctl_proto_menu")],
@@ -325,7 +327,7 @@ def ctl_menu_kb():
         [InlineKeyboardButton(text=f"👥 الحصة: {s['quota']}", callback_data="ctl_quota_menu")],
         [InlineKeyboardButton(text=f"⚡ الحقن: {inj}", callback_data="ctl_inj_menu")],
         [InlineKeyboardButton(text=f"🔄 التوليد التلقائي: {en}", callback_data="ctl_toggle_enabled")],
-        [InlineKeyboardButton(text="✏️ تعديل UUID/Path", callback_data="ctl_uuid_path")],
+        [InlineKeyboardButton(text="✏️ UUID/Path", callback_data="ctl_uuid_path")],
         [InlineKeyboardButton(text="🔙 رجوع", callback_data="ctl_back")],
     ])
 
@@ -348,18 +350,15 @@ async def create_campaign_and_post(cfg_id, hour_key_override=None, quota_overrid
     cfg = db.execute("SELECT * FROM configs WHERE id=?", (cfg_id,)).fetchone()
     if not cfg:
         return None
-    hour_key = hour_key_override or datetime.utcnow().strftime("%Y%m%d%H")
-    if db.execute("SELECT id FROM campaigns WHERE hour_key=?", (hour_key,)).fetchone():
-        return None
+    hour_key = hour_key_override or datetime.utcnow().strftime("%Y%m%d%H%M%S")
     quota = quota_override or load_settings()["quota"]
-    db.execute("UPDATE campaigns SET is_current=0 WHERE is_current=1")
     cur = db.execute(
-        "INSERT INTO campaigns(text,cfg_id,quota,is_current,hour_key,sni,protocol,network,created_at) VALUES(?,?,?,1,?,?,?,?,?)",
+        "INSERT INTO campaigns(text,cfg_id,quota,is_current,hour_key,sni,protocol,network,created_at) "
+        "VALUES(?,?,?,1,?,?,?,?,?)",
         (CAMPAIGN_TEXT_BASE + f"🎁 الحصة: {quota} مستخدم", cfg_id, quota, hour_key, sni, proto, net, now())
     )
     cid = cur.lastrowid
     db.commit()
-
     text = CAMPAIGN_TEXT_BASE + (
         f"🎁 الحصة: {quota} مستخدم فقط لهذه الساعة.\n"
         f"🎯 الهدف: {sni or 'default'}\n"
@@ -367,16 +366,15 @@ async def create_campaign_and_post(cfg_id, hour_key_override=None, quota_overrid
     )
     db.execute("UPDATE campaigns SET text=? WHERE id=?", (text, cid))
     db.commit()
-
     kb = campaign_kb(cid)
-    chats = []
-    if GROUP_ID: chats.append(GROUP_ID)
-    if CHANNEL_ID: chats.append(CHANNEL_ID)
-    for chat in chats:
+    for chat in [GROUP_ID, CHANNEL_ID]:
+        if not chat: continue
         try:
             msg = await bot.send_message(chat, text, reply_markup=kb)
-            db.execute("INSERT INTO campaign_messages(campaign_id,chat_id,message_id,orig_text) VALUES(?,?,?,?)",
-                       (cid, str(chat), msg.message_id, text))
+            db.execute(
+                "INSERT INTO campaign_messages(campaign_id,chat_id,message_id,orig_text) VALUES(?,?,?,?)",
+                (cid, str(chat), msg.message_id, text)
+            )
         except Exception as e:
             logging.warning(f"post campaign to {chat} failed: {e}")
     db.commit()
@@ -388,7 +386,7 @@ async def mark_quota_reached(cid):
     new_text = None
     for r in rows:
         if new_text is None:
-            new_text = r["orig_text"] + "\n\n✅ تم توزيع الحصة بالكامل — انتظر الساعة القادمة."
+            new_text = r["orig_text"] + "\n\n✅ تم توزيع الحصة بالكامل — انتظر الحملة القادمة."
         try:
             await bot.edit_message_text(text=new_text, chat_id=to_chat_id(r["chat_id"]),
                                         message_id=r["message_id"], reply_markup=None)
@@ -401,11 +399,11 @@ async def send_file_to_user(uid, cfg_id):
     if not cfg:
         await bot.send_message(uid, "الملف غير متوفر.")
         return
-    camp = db.execute("SELECT hour_key, sni FROM campaigns WHERE cfg_id=? ORDER BY id DESC LIMIT 1", (cfg_id,)).fetchone()
+    camp = db.execute("SELECT created_at FROM campaigns WHERE cfg_id=? ORDER BY id DESC LIMIT 1", (cfg_id,)).fetchone()
     expiry = ""
-    if camp and camp["hour_key"]:
+    if camp and camp["created_at"]:
         try:
-            dt = datetime.strptime(camp["hour_key"], "%Y%m%d%H") + timedelta(hours=1)
+            dt = datetime.fromisoformat(camp["created_at"]) + timedelta(hours=1)
             expiry = f"⏰ صالح حتى {dt.strftime('%H:%M')} UTC."
         except Exception:
             pass
@@ -433,7 +431,7 @@ async def process_join(uid, cid):
         return ("already", "لقد حصلت على الملف مسبقاً.", camp["cfg_id"])
     cnt = db.execute("SELECT COUNT(*) c FROM participations WHERE campaign_id=?", (cid,)).fetchone()["c"]
     if cnt >= camp["quota"]:
-        return ("quota_full", "انتهت حصة هذه الساعة. انتظر الساعة القادمة.", None)
+        return ("quota_full", "انتهت حصة هذه الحملة. انتظر الحملة القادمة.", None)
     db.execute("INSERT INTO participations(campaign_id,user_id,created_at) VALUES(?,?,?)", (cid, uid, now()))
     db.execute("UPDATE users SET allowed=1, interacted=1 WHERE user_id=?", (uid,))
     db.commit()
@@ -491,7 +489,7 @@ async def on_recheck(cq: CallbackQuery):
         await cq.message.answer(text, reply_markup=go_group_kb() if status == "expired" else None)
 
 
-# ==================== Admin: Campaign/Users/Stats ====================
+# ==================== Admin basic ====================
 
 @router.callback_query(F.data == "admin_status")
 async def admin_status(cq: CallbackQuery):
@@ -502,35 +500,15 @@ async def admin_status(cq: CallbackQuery):
     txt = f"🔄 عمليات GitHub النشطة: {len(runs)}\n\n"
     if camp:
         cnt = db.execute("SELECT COUNT(*) c FROM participations WHERE campaign_id=?", (camp["id"],)).fetchone()["c"]
-        txt += (f"📊 الحملة #{camp['id']}\nالساعة: {camp['hour_key']}\n"
-                f"SNI: {camp['sni']}\nالبروتوكول: {camp['protocol']} / {camp['network']}\n"
-                f"الحصة: {cnt}/{camp['quota']}\nالملف: #{camp['cfg_id']}")
+        txt += (f"📊 الحملة #{camp['id']}\n"
+                f"الحصة: {cnt}/{camp['quota']}\n"
+                f"الملف: #{camp['cfg_id']}\n"
+                f"SNI: {camp['sni'] or '-'}\n"
+                f"بروتوكول: {camp['protocol'] or '-'}/{camp['network'] or '-'}")
     else:
         txt += "لا توجد حملة حالية."
     await cq.message.answer(txt)
     await cq.answer()
-
-
-@router.callback_query(F.data == "admin_files")
-async def admin_files(cq: CallbackQuery):
-    if cq.from_user.id != ADMIN_ID:
-        await cq.answer("غير مسموح", show_alert=True); return
-    rows = db.execute("SELECT id,name,active FROM configs ORDER BY id DESC LIMIT 30").fetchall()
-    if not rows:
-        await cq.message.answer("لا توجد ملفات."); await cq.answer(); return
-    kb = [[InlineKeyboardButton(text=f"{'✅' if r['active'] else '❌'} {r['name']} (#{r['id']})",
-                                callback_data=f"delcfg:{r['id']}")] for r in rows]
-    await cq.message.answer("اضغط لتعطيل/تفعيل:", reply_markup=InlineKeyboardMarkup(inline_keyboard=kb))
-    await cq.answer()
-
-
-@router.callback_query(F.data.startswith("delcfg:"))
-async def toggle_cfg(cq: CallbackQuery):
-    if cq.from_user.id != ADMIN_ID:
-        await cq.answer("غير مسموح", show_alert=True); return
-    cid = int(cq.data.split(":", 1)[1])
-    db.execute("UPDATE configs SET active = 1 - active WHERE id=?", (cid,)); db.commit()
-    await cq.answer("تم التبديل"); await admin_files(cq)
 
 
 @router.callback_query(F.data == "admin_users")
@@ -540,7 +518,7 @@ async def admin_users(cq: CallbackQuery):
     rows = db.execute("SELECT user_id,username,allowed,interacted,joined_channel,joined_group FROM users ORDER BY created_at DESC LIMIT 50").fetchall()
     lines = [f"👥 آخر {len(rows)} مستخدم:"]
     for r in rows:
-        lines.append(f"<code>{r['user_id']}</code> @{r['username'] or '-'} a={r['allowed']} i={r['interacted']} ch={r['joined_channel']} gr={r['joined_group']}")
+        lines.append(f"<code>{r['user_id']}</code> @{r['username'] or '-'} a={r['allowed']} i={r['interacted']}")
     await cq.message.answer("\n".join(lines)); await cq.answer()
 
 
@@ -551,22 +529,282 @@ async def admin_stats(cq: CallbackQuery):
     total = db.execute("SELECT COUNT(*) c FROM users").fetchone()["c"]
     allowed = db.execute("SELECT COUNT(*) c FROM users WHERE allowed=1").fetchone()["c"]
     interacted = db.execute("SELECT COUNT(*) c FROM users WHERE interacted=1").fetchone()["c"]
-    configs = db.execute("SELECT COUNT(*) c FROM configs WHERE active=1").fetchone()["c"]
+    configs = db.execute("SELECT COUNT(*) c FROM configs").fetchone()["c"]
     campaigns = db.execute("SELECT COUNT(*) c FROM campaigns").fetchone()["c"]
+    active = db.execute("SELECT COUNT(*) c FROM campaigns WHERE is_current=1").fetchone()["c"]
     await cq.message.answer(
-        f"📊 المستخدمون: {total}\nالمسموح: {allowed}\nتفاعلوا: {interacted}\nالملفات النشطة: {configs}\nالحملات: {campaigns}"
+        f"📊 المستخدمون: {total}\nالمسموح: {allowed}\nتفاعلوا: {interacted}\n"
+        f"الملفات: {configs}\nالحملات: {campaigns} (نشطة: {active})"
     )
     await cq.answer()
 
 
-# ==================== Config Control Panel ====================
+# ==================== Files management ====================
+
+@router.callback_query(F.data == "admin_files")
+async def admin_files(cq: CallbackQuery):
+    if cq.from_user.id != ADMIN_ID:
+        await cq.answer("غير مسموح", show_alert=True); return
+    rows = db.execute(
+        "SELECT c.id, c.name, c.active, "
+        "(SELECT COUNT(*) FROM campaigns k WHERE k.cfg_id=c.id AND k.is_current=1) AS act_camp "
+        "FROM configs c ORDER BY c.id DESC LIMIT 30"
+    ).fetchall()
+    if not rows:
+        await cq.message.answer("لا توجد ملفات. أرسل ملفاً للبوت ليُحفظ.")
+        await cq.answer(); return
+    kb = []
+    for r in rows:
+        mark = "🟢" if r["act_camp"] > 0 else ("✅" if r["active"] else "❌")
+        kb.append([InlineKeyboardButton(
+            text=f"{mark} #{r['id']} {r['name'][:30]}",
+            callback_data=f"cfg_open:{r['id']}"
+        )])
+    kb.append([InlineKeyboardButton(text="🔙 رجوع", callback_data="ctl_back")])
+    await cq.message.answer("📂 الملفات المحفوظة:", reply_markup=InlineKeyboardMarkup(inline_keyboard=kb))
+    await cq.answer()
+
+
+@router.callback_query(F.data.startswith("cfg_open:"))
+async def cfg_open(cq: CallbackQuery):
+    if cq.from_user.id != ADMIN_ID:
+        await cq.answer("غير مسموح", show_alert=True); return
+    cid = int(cq.data.split(":", 1)[1])
+    cfg = db.execute("SELECT * FROM configs WHERE id=?", (cid,)).fetchone()
+    if not cfg:
+        await cq.answer("الملف غير موجود", show_alert=True); return
+    total_camps = db.execute("SELECT COUNT(*) c FROM campaigns WHERE cfg_id=?", (cid,)).fetchone()["c"]
+    active_camps = db.execute("SELECT COUNT(*) c FROM campaigns WHERE cfg_id=? AND is_current=1", (cid,)).fetchone()["c"]
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="▶️ نشر الآن", callback_data=f"cfg_publish:{cid}")],
+        [InlineKeyboardButton(text=f"🚫 إلغاء النشر ({active_camps})", callback_data=f"cfg_cancel:{cid}")],
+        [InlineKeyboardButton(text="📤 إرسال لي", callback_data=f"cfg_send:{cid}")],
+        [InlineKeyboardButton(text=f"🗑 حذف كامل ({total_camps} حملة)", callback_data=f"cfg_delete:{cid}")],
+        [InlineKeyboardButton(text="🔙 رجوع", callback_data="admin_files")],
+    ])
+    text = (
+        f"📄 <b>#{cfg['id']} {cfg['name']}</b>\n\n"
+        f"📢 حملات نشطة: {active_camps}\n"
+        f"📊 إجمالي الحملات: {total_camps}\n"
+        f"📝 Caption: {(cfg['caption'] or '-')[:200]}"
+    )
+    await cq.message.answer(text, reply_markup=kb)
+    await cq.answer()
+
+
+@router.callback_query(F.data.startswith("cfg_send:"))
+async def cfg_send(cq: CallbackQuery):
+    if cq.from_user.id != ADMIN_ID:
+        await cq.answer("غير مسموح", show_alert=True); return
+    cid = int(cq.data.split(":", 1)[1])
+    cfg = db.execute("SELECT * FROM configs WHERE id=?", (cid,)).fetchone()
+    if not cfg:
+        await cq.answer("غير موجود", show_alert=True); return
+    await bot.send_document(ADMIN_ID, cfg["file_id"], caption=f"#{cid} {cfg['name']}")
+    await cq.answer("أُرسل")
+
+
+@router.callback_query(F.data.startswith("cfg_publish:"))
+async def cfg_publish(cq: CallbackQuery):
+    if cq.from_user.id != ADMIN_ID:
+        await cq.answer("غير مسموح", show_alert=True); return
+    cid = int(cq.data.split(":", 1)[1])
+    cfg = db.execute("SELECT * FROM configs WHERE id=?", (cid,)).fetchone()
+    if not cfg:
+        await cq.answer("غير موجود", show_alert=True); return
+    s = load_settings()
+    camp_id = await create_campaign_and_post(
+        cid, sni=s["sni"], proto=s["protocol"], net=s["network"],
+        quota_override=s["quota"]
+    )
+    await cq.answer("✅" if camp_id else "❌")
+    if camp_id:
+        await cq.message.answer(f"✅ حملة #{camp_id} منشورة للملف #{cid}")
+    else:
+        await cq.message.answer("فشل النشر")
+
+
+@router.callback_query(F.data.startswith("cfg_cancel:"))
+async def cfg_cancel(cq: CallbackQuery):
+    if cq.from_user.id != ADMIN_ID:
+        await cq.answer("غير مسموح", show_alert=True); return
+    cid = int(cq.data.split(":", 1)[1])
+    camps = db.execute("SELECT id FROM campaigns WHERE cfg_id=? AND is_current=1", (cid,)).fetchall()
+    cancelled = 0
+    for camp in camps:
+        camp_id = camp["id"]
+        db.execute("UPDATE campaigns SET is_current=0 WHERE id=?", (camp_id,))
+        rows = db.execute("SELECT chat_id,message_id FROM campaign_messages WHERE campaign_id=?", (camp_id,)).fetchall()
+        for r in rows:
+            try:
+                await bot.edit_message_text(
+                    text="🚫 أُلغيت هذه الحملة.",
+                    chat_id=to_chat_id(r["chat_id"]),
+                    message_id=r["message_id"],
+                    reply_markup=None
+                )
+            except Exception:
+                pass
+        cancelled += 1
+    db.commit()
+    await cq.answer(f"🚫 {cancelled}")
+    await cq.message.answer(f"🚫 أُلغيت {cancelled} حملة للملف #{cid}")
+
+
+@router.callback_query(F.data.startswith("cfg_delete:"))
+async def cfg_delete(cq: CallbackQuery):
+    if cq.from_user.id != ADMIN_ID:
+        await cq.answer("غير مسموح", show_alert=True); return
+    cid = int(cq.data.split(":", 1)[1])
+    camps = db.execute("SELECT id FROM campaigns WHERE cfg_id=?", (cid,)).fetchall()
+    deleted_msgs = 0
+    for camp in camps:
+        camp_id = camp["id"]
+        rows = db.execute("SELECT chat_id,message_id FROM campaign_messages WHERE campaign_id=?", (camp_id,)).fetchall()
+        for r in rows:
+            try:
+                await bot.delete_message(to_chat_id(r["chat_id"]), r["message_id"])
+                deleted_msgs += 1
+            except Exception:
+                pass
+        db.execute("DELETE FROM campaign_messages WHERE campaign_id=?", (camp_id,))
+        db.execute("DELETE FROM participations WHERE campaign_id=?", (camp_id,))
+    db.execute("DELETE FROM campaigns WHERE cfg_id=?", (cid,))
+    db.execute("DELETE FROM configs WHERE id=?", (cid,))
+    db.commit()
+    await cq.answer("🗑")
+    await cq.message.answer(
+        f"🗑 حُذف الملف #{cid}\n"
+        f"• حملات محذوفة: {len(camps)}\n"
+        f"• رسائل محذوفة: {deleted_msgs}"
+    )
+
+
+# ==================== Campaigns management ====================
+
+@router.callback_query(F.data == "admin_campaigns")
+async def admin_campaigns(cq: CallbackQuery):
+    if cq.from_user.id != ADMIN_ID:
+        await cq.answer("غير مسموح", show_alert=True); return
+    rows = db.execute("""
+        SELECT c.id, c.cfg_id, c.quota, c.is_current, c.created_at,
+               (SELECT COUNT(*) FROM participations p WHERE p.campaign_id=c.id) AS cnt
+        FROM campaigns c ORDER BY c.id DESC LIMIT 30
+    """).fetchall()
+    if not rows:
+        await cq.message.answer("لا توجد حملات.")
+        await cq.answer(); return
+    kb = []
+    for r in rows:
+        status = "🟢" if r["is_current"] else "🔒"
+        kb.append([InlineKeyboardButton(
+            text=f"{status} #{r['id']} ملف#{r['cfg_id']}  {r['cnt']}/{r['quota']}",
+            callback_data=f"camp_open:{r['id']}"
+        )])
+    kb.append([InlineKeyboardButton(text="🔙 رجوع", callback_data="ctl_back")])
+    await cq.message.answer("📢 الحملات:", reply_markup=InlineKeyboardMarkup(inline_keyboard=kb))
+    await cq.answer()
+
+
+@router.callback_query(F.data.startswith("camp_open:"))
+async def camp_open(cq: CallbackQuery):
+    if cq.from_user.id != ADMIN_ID:
+        await cq.answer("غير مسموح", show_alert=True); return
+    camp_id = int(cq.data.split(":", 1)[1])
+    camp = db.execute("SELECT * FROM campaigns WHERE id=?", (camp_id,)).fetchone()
+    if not camp:
+        await cq.answer("غير موجودة", show_alert=True); return
+    cnt = db.execute("SELECT COUNT(*) c FROM participations WHERE campaign_id=?", (camp_id,)).fetchone()["c"]
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🚫 إلغاء (تعطيل الأزرار)", callback_data=f"camp_cancel:{camp_id}")],
+        [InlineKeyboardButton(text="🗑 حذف من القناة/المجموعة", callback_data=f"camp_delete:{camp_id}")],
+        [InlineKeyboardButton(text="👥 المشاركون", callback_data=f"camp_users:{camp_id}")],
+        [InlineKeyboardButton(text="🔙 رجوع", callback_data="admin_campaigns")],
+    ])
+    status = "🟢 نشطة" if camp["is_current"] else "🔒 مغلقة"
+    await cq.message.answer(
+        f"📢 حملة #{camp_id}\n"
+        f"📄 ملف #{camp['cfg_id']}\n"
+        f"📊 {cnt}/{camp['quota']}\n"
+        f"🕐 {camp['created_at']}\n"
+        f"📌 {status}",
+        reply_markup=kb
+    )
+    await cq.answer()
+
+
+@router.callback_query(F.data.startswith("camp_cancel:"))
+async def camp_cancel(cq: CallbackQuery):
+    if cq.from_user.id != ADMIN_ID:
+        await cq.answer("غير مسموح", show_alert=True); return
+    camp_id = int(cq.data.split(":", 1)[1])
+    db.execute("UPDATE campaigns SET is_current=0 WHERE id=?", (camp_id,))
+    db.commit()
+    rows = db.execute("SELECT chat_id,message_id FROM campaign_messages WHERE campaign_id=?", (camp_id,)).fetchall()
+    for r in rows:
+        try:
+            await bot.edit_message_text(
+                text="🚫 أُلغيت هذه الحملة. انتظر الحملة القادمة.",
+                chat_id=to_chat_id(r["chat_id"]),
+                message_id=r["message_id"],
+                reply_markup=None
+            )
+        except Exception:
+            pass
+    await cq.answer("أُلغيت")
+    await cq.message.answer(f"🚫 أُلغيت الحملة #{camp_id}")
+
+
+@router.callback_query(F.data.startswith("camp_delete:"))
+async def camp_delete(cq: CallbackQuery):
+    if cq.from_user.id != ADMIN_ID:
+        await cq.answer("غير مسموح", show_alert=True); return
+    camp_id = int(cq.data.split(":", 1)[1])
+    rows = db.execute("SELECT chat_id,message_id FROM campaign_messages WHERE campaign_id=?", (camp_id,)).fetchall()
+    deleted = 0
+    for r in rows:
+        try:
+            await bot.delete_message(to_chat_id(r["chat_id"]), r["message_id"])
+            deleted += 1
+        except Exception:
+            pass
+    db.execute("DELETE FROM campaign_messages WHERE campaign_id=?", (camp_id,))
+    db.execute("DELETE FROM participations WHERE campaign_id=?", (camp_id,))
+    db.execute("DELETE FROM campaigns WHERE id=?", (camp_id,))
+    db.commit()
+    await cq.answer("حُذفت")
+    await cq.message.answer(f"🗑 حُذفت الحملة #{camp_id} ({deleted} رسالة)")
+
+
+@router.callback_query(F.data.startswith("camp_users:"))
+async def camp_users(cq: CallbackQuery):
+    if cq.from_user.id != ADMIN_ID:
+        await cq.answer("غير مسموح", show_alert=True); return
+    camp_id = int(cq.data.split(":", 1)[1])
+    rows = db.execute("""
+        SELECT p.user_id, u.username, p.created_at
+        FROM participations p LEFT JOIN users u ON u.user_id = p.user_id
+        WHERE p.campaign_id=?
+        ORDER BY p.created_at
+    """, (camp_id,)).fetchall()
+    if not rows:
+        await cq.message.answer("لا مشاركون بعد.")
+    else:
+        lines = [f"👥 مشاركو الحملة #{camp_id} ({len(rows)}):"]
+        for r in rows:
+            lines.append(f"<code>{r['user_id']}</code> @{r['username'] or '-'}")
+        await cq.message.answer("\n".join(lines))
+    await cq.answer()
+
+
+# ==================== Config control panel ====================
 
 @router.callback_query(F.data == "ctl_menu")
 async def ctl_menu(cq: CallbackQuery):
     if cq.from_user.id != ADMIN_ID:
         await cq.answer("غير مسموح", show_alert=True); return
     s = load_settings()
-    text = (f"⚙️ لوحة الإعدادات الحالية:\n\n"
+    text = (f"⚙️ لوحة الإعدادات:\n\n"
             f"🎯 SNI: <code>{s['sni']}</code>\n"
             f"🔧 البروتوكول: <b>{s['protocol'].upper()}</b>\n"
             f"🌐 النمط: <b>{s['network'].upper()}</b>\n"
@@ -591,7 +829,7 @@ async def ctl_sni_menu(cq: CallbackQuery):
         await cq.answer("غير مسموح", show_alert=True); return
     kb = [[InlineKeyboardButton(text=name, callback_data=f"ctl_sni_set:{val}")] for name, val in SNI_PRESETS]
     kb.append([InlineKeyboardButton(text="🔙 رجوع", callback_data="ctl_menu")])
-    await cq.message.edit_text("اختر SNI (الهدف الذي سيظهر للمشغّل):", reply_markup=InlineKeyboardMarkup(inline_keyboard=kb))
+    await cq.message.edit_text("اختر SNI:", reply_markup=InlineKeyboardMarkup(inline_keyboard=kb))
     await cq.answer()
 
 
@@ -600,9 +838,8 @@ async def ctl_sni_set(cq: CallbackQuery, state: FSMContext):
     val = cq.data.split(":", 1)[1]
     if val == "custom":
         await state.set_state(CtlStates.custom_sni)
-        await cq.message.answer("أرسل SNI مخصصاً (مثل www.example.com):")
-        await cq.answer()
-        return
+        await cq.message.answer("أرسل SNI مخصصاً:")
+        await cq.answer(); return
     s = load_settings(); s["sni"] = val; save_settings(s)
     await cq.answer(f"SNI = {val}")
     await ctl_menu(cq)
@@ -671,7 +908,7 @@ async def ctl_quota_menu(cq: CallbackQuery):
          InlineKeyboardButton(text="✏️ آخر", callback_data="ctl_quota_set:custom")],
         [InlineKeyboardButton(text="🔙 رجوع", callback_data="ctl_menu")],
     ]
-    await cq.message.edit_text("اختر الحصة لكل ساعة:", reply_markup=InlineKeyboardMarkup(inline_keyboard=kb))
+    await cq.message.edit_text("اختر الحصة:", reply_markup=InlineKeyboardMarkup(inline_keyboard=kb))
     await cq.answer()
 
 
@@ -718,7 +955,7 @@ async def ctl_inj_menu(cq: CallbackQuery):
         [InlineKeyboardButton(text="📝 Payload", callback_data="ctl_inj_payload")],
         [InlineKeyboardButton(text="🔙 رجوع", callback_data="ctl_menu")],
     ]
-    await cq.message.edit_text("إعدادات الحقن (اختياري):", reply_markup=InlineKeyboardMarkup(inline_keyboard=kb))
+    await cq.message.edit_text("إعدادات الحقن:", reply_markup=InlineKeyboardMarkup(inline_keyboard=kb))
     await cq.answer()
 
 
@@ -732,8 +969,7 @@ async def ctl_inj_toggle(cq: CallbackQuery):
 @router.callback_query(F.data == "ctl_inj_host")
 async def ctl_inj_host(cq: CallbackQuery, state: FSMContext):
     await state.set_state(CtlStates.inject_host)
-    await cq.message.answer("أرسل Host:");
-    await cq.answer()
+    await cq.message.answer("أرسل Host:"); await cq.answer()
 
 
 @router.message(CtlStates.inject_host)
@@ -746,8 +982,7 @@ async def set_inj_host(m: Message, state: FSMContext):
 @router.callback_query(F.data == "ctl_inj_port")
 async def ctl_inj_port(cq: CallbackQuery, state: FSMContext):
     await state.set_state(CtlStates.inject_port)
-    await cq.message.answer("أرسل Port:")
-    await cq.answer()
+    await cq.message.answer("أرسل Port:"); await cq.answer()
 
 
 @router.message(CtlStates.inject_port)
@@ -760,8 +995,7 @@ async def set_inj_port(m: Message, state: FSMContext):
 @router.callback_query(F.data == "ctl_inj_payload")
 async def ctl_inj_payload(cq: CallbackQuery, state: FSMContext):
     await state.set_state(CtlStates.inject_payload)
-    await cq.message.answer("أرسل Payload كاملاً:")
-    await cq.answer()
+    await cq.message.answer("أرسل Payload:"); await cq.answer()
 
 
 @router.message(CtlStates.inject_payload)
@@ -774,8 +1008,7 @@ async def set_inj_payload(m: Message, state: FSMContext):
 @router.callback_query(F.data == "ctl_uuid_path")
 async def ctl_uuid_path(cq: CallbackQuery, state: FSMContext):
     await state.set_state(CtlStates.uuid)
-    await cq.message.answer("أرسل UUID:")
-    await cq.answer()
+    await cq.message.answer("أرسل UUID:"); await cq.answer()
 
 
 @router.message(CtlStates.uuid)
@@ -798,26 +1031,26 @@ async def ctl_trigger_now(cq: CallbackQuery):
     if cq.from_user.id != ADMIN_ID:
         await cq.answer("غير مسموح", show_alert=True); return
     s = load_settings()
-    # cancel old first
-    cancelled = await github_cancel_active()
     ok, msg = await github_trigger_hourly(
         override=True, sni=s["sni"], protocol=s["protocol"],
         network=s["network"], quota=s["quota"]
     )
     await cq.answer()
     await cq.message.answer(
-        f"{'✅' if ok else '❌'} {msg}\nعمليات قديمة أُلغيت: {cancelled}\n"
-        f"SNI: {s['sni']}\nبروتوكول: {s['protocol']} / {s['network']}\nالحصة: {s['quota']}"
+        f"{'✅' if ok else '❌'} {msg}\n"
+        f"SNI: {s['sni']}\n"
+        f"بروتوكول: {s['protocol']} / {s['network']}\n"
+        f"الحصة: {s['quota']}"
     )
 
 
-@router.callback_query(F.data == "ctl_stop")
-async def ctl_stop(cq: CallbackQuery):
+@router.callback_query(F.data == "ctl_stop_all")
+async def ctl_stop_all(cq: CallbackQuery):
     if cq.from_user.id != ADMIN_ID:
         await cq.answer("غير مسموح", show_alert=True); return
-    cancelled = await github_cancel_active()
+    n = await github_cancel_all()
     await cq.answer()
-    await cq.message.answer(f"🛑 أُلغي {cancelled} تشغيل نشط.")
+    await cq.message.answer(f"🛑 أُلغيت {n} تشغيل نشط")
 
 
 # ==================== Document reception ====================
@@ -827,36 +1060,23 @@ async def on_document(m: Message):
     if m.from_user.id != ADMIN_ID:
         await m.answer("غير مسموح."); return
     file_id = m.document.file_id
-    if db.execute("SELECT id FROM configs WHERE file_id=?", (file_id,)).fetchone():
-        await m.answer("الملف مستلم مسبقاً."); return
     name = m.document.file_name or f"cfg_{int(datetime.utcnow().timestamp())}"
     caption = m.caption or ""
-    cur = db.execute("INSERT INTO configs(name,file_id,caption,active,created_at) VALUES(?,?,?,1,?)",
-                     (name, file_id, caption, now()))
-    cfg_id = cur.lastrowid; db.commit()
+    cur = db.execute(
+        "INSERT INTO configs(name,file_id,caption,active,created_at) VALUES(?,?,?,1,?)",
+        (name, file_id, caption, now())
+    )
+    cfg_id = cur.lastrowid
+    db.commit()
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="▶️ نشر الآن", callback_data=f"cfg_publish:{cfg_id}")],
+        [InlineKeyboardButton(text="📤 إرسال لي", callback_data=f"cfg_send:{cfg_id}")],
+        [InlineKeyboardButton(text="📂 كل الملفات", callback_data="admin_files")],
+    ])
+    await m.answer(f"✅ ملف #{cfg_id} محفوظ\n{name}", reply_markup=kb)
 
-    # parse JSON caption from workflow
-    meta = None
-    try:
-        meta = json.loads(caption)
-        if not isinstance(meta, dict): meta = None
-    except Exception:
-        meta = None
 
-    if meta and "hour" in meta:
-        cid = await create_campaign_and_post(
-            cfg_id,
-            hour_key_override=str(meta.get("hour")),
-            quota_override=int(meta.get("quota", load_settings()["quota"])),
-            sni=meta.get("sni", ""), proto=meta.get("proto", ""), net=meta.get("net", "")
-        )
-        if cid:
-            await m.answer(f"✅ ملف #{cfg_id} → حملة #{cid}")
-        else:
-            await m.answer(f"⚠️ ملف #{cfg_id} حُفظ، لكن حملة هذه الساعة موجودة.")
-    else:
-        await m.answer(f"✅ ملف #{cfg_id} محفوظ. للنشر استخدم /post")
-
+# ==================== Commands ====================
 
 @router.message(Command("status"))
 async def cmd_status(m: Message):
@@ -865,45 +1085,129 @@ async def cmd_status(m: Message):
     if not camp:
         await m.answer("لا توجد حملة."); return
     cnt = db.execute("SELECT COUNT(*) c FROM participations WHERE campaign_id=?", (camp["id"],)).fetchone()["c"]
-    await m.answer(f"#{camp['id']} | {camp['hour_key']} | {cnt}/{camp['quota']} | {camp['sni']} | {camp['protocol']}/{camp['network']}")
+    await m.answer(
+        f"#{camp['id']} | {cnt}/{camp['quota']} | ملف #{camp['cfg_id']} | {camp['created_at']}"
+    )
 
 
 @router.message(Command("post"))
 async def cmd_post(m: Message):
     if m.from_user.id != ADMIN_ID: return
-    cfg = db.execute("SELECT * FROM configs WHERE active=1 ORDER BY id DESC LIMIT 1").fetchone()
+    cfg = db.execute("SELECT * FROM configs ORDER BY id DESC LIMIT 1").fetchone()
     if not cfg:
-        await m.answer("لا يوجد ملف."); return
+        await m.answer("لا يوجد ملف. أرسل ملفاً أولاً."); return
     s = load_settings()
-    cid = await create_campaign_and_post(cfg["id"], sni=s["sni"], proto=s["protocol"], net=s["network"])
-    await m.answer(f"✅ #{cid}" if cid else "فشل: حملة لهذه الساعة موجودة.")
+    cid = await create_campaign_and_post(
+        cfg["id"], sni=s["sni"], proto=s["protocol"], net=s["network"],
+        quota_override=s["quota"]
+    )
+    await m.answer(f"✅ حملة #{cid} منشورة للملف #{cfg['id']}" if cid else "فشل")
 
 
-# ==================== Hourly Watch ====================
+@router.message(Command("delete"))
+async def cmd_delete(m: Message):
+    if m.from_user.id != ADMIN_ID: return
+    parts = (m.text or "").split(maxsplit=1)
+    if len(parts) < 2:
+        await m.answer("الاستخدام: /delete <رقم_الحملة_أو_الملف>"); return
+    try:
+        num = int(parts[1])
+    except:
+        await m.answer("رقم غير صحيح"); return
+    camp = db.execute("SELECT * FROM campaigns WHERE id=?", (num,)).fetchone()
+    if camp:
+        await camp_delete_direct(m, num); return
+    cfg = db.execute("SELECT * FROM configs WHERE id=?", (num,)).fetchone()
+    if cfg:
+        await cfg_delete_direct(m, num); return
+    await m.answer("لم أجد حملاً ولا ملفاً بهذا الرقم.")
 
-warned_hours = set()
+
+async def camp_delete_direct(m: Message, camp_id: int):
+    rows = db.execute("SELECT chat_id,message_id FROM campaign_messages WHERE campaign_id=?", (camp_id,)).fetchall()
+    deleted = 0
+    for r in rows:
+        try:
+            await bot.delete_message(to_chat_id(r["chat_id"]), r["message_id"])
+            deleted += 1
+        except Exception:
+            pass
+    db.execute("DELETE FROM campaign_messages WHERE campaign_id=?", (camp_id,))
+    db.execute("DELETE FROM participations WHERE campaign_id=?", (camp_id,))
+    db.execute("DELETE FROM campaigns WHERE id=?", (camp_id,))
+    db.commit()
+    await m.answer(f"🗑 حُذفت الحملة #{camp_id} ({deleted} رسالة)")
 
 
-async def hourly_watch():
-    while True:
-        await asyncio.sleep(300)
-        now_dt = datetime.utcnow()
-        hour_key = now_dt.strftime("%Y%m%d%H")
-        if hour_key in warned_hours: continue
-        camp = db.execute("SELECT 1 FROM campaigns WHERE hour_key=?", (hour_key,)).fetchone()
-        if not camp and now_dt.minute >= 10:
-            warned_hours.add(hour_key)
+async def cfg_delete_direct(m: Message, cid: int):
+    camps = db.execute("SELECT id FROM campaigns WHERE cfg_id=?", (cid,)).fetchall()
+    deleted = 0
+    for camp in camps:
+        camp_id = camp["id"]
+        rows = db.execute("SELECT chat_id,message_id FROM campaign_messages WHERE campaign_id=?", (camp_id,)).fetchall()
+        for r in rows:
             try:
-                await bot.send_message(ADMIN_ID, f"⚠️ لم يصل ملف للساعة {hour_key}.")
-            except Exception: pass
+                await bot.delete_message(to_chat_id(r["chat_id"]), r["message_id"])
+                deleted += 1
+            except Exception:
+                pass
+        db.execute("DELETE FROM campaign_messages WHERE campaign_id=?", (camp_id,))
+        db.execute("DELETE FROM participations WHERE campaign_id=?", (camp_id,))
+    db.execute("DELETE FROM campaigns WHERE cfg_id=?", (cid,))
+    db.execute("DELETE FROM configs WHERE id=?", (cid,))
+    db.commit()
+    await m.answer(f"🗑 حُذف الملف #{cid} ({len(camps)} حملة، {deleted} رسالة)")
 
+
+@router.message(Command("testpost"))
+async def cmd_testpost(m: Message):
+    if m.from_user.id != ADMIN_ID: return
+    msg = "🧪 اختبار نشر — إن وصلتك هنا فالإرسال يعمل ✅"
+    lines = []
+    targets = []
+    if GROUP_ID: targets.append(("GROUP", GROUP_ID))
+    if CHANNEL_ID: targets.append(("CHANNEL", CHANNEL_ID))
+    if not targets:
+        await m.answer("❌ CHANNEL_ID و GROUP_ID فارغان في الأسرار.")
+        return
+    for label, chat in targets:
+        try:
+            sent = await bot.send_message(chat, msg)
+            lines.append(f"✅ {label} ({chat}): msg #{sent.message_id}")
+        except Exception as e:
+            lines.append(f"❌ {label} ({chat}): {e}")
+    await m.answer("\n".join(lines))
+
+
+@router.message(Command("files"))
+async def cmd_files(m: Message):
+    if m.from_user.id != ADMIN_ID: return
+    rows = db.execute("SELECT id, name, created_at FROM configs ORDER BY id DESC LIMIT 30").fetchall()
+    if not rows:
+        await m.answer("لا توجد ملفات."); return
+    lines = ["📂 الملفات:"]
+    for r in rows:
+        lines.append(f"#{r['id']} {r['name']}")
+    await m.answer("\n".join(lines))
+
+
+# ==================== Main ====================
 
 async def main():
     global BOT_USERNAME
-    me = await bot.get_me(); BOT_USERNAME = me.username
-    try: await bot.set_my_commands([BotCommand(command="start", description="بدء")])
-    except Exception: pass
-    asyncio.create_task(hourly_watch())
+    me = await bot.get_me()
+    BOT_USERNAME = me.username
+    try:
+        await bot.set_my_commands([
+            BotCommand(command="start", description="بدء"),
+            BotCommand(command="post", description="نشر آخر ملف"),
+            BotCommand(command="status", description="حالة الحملة"),
+            BotCommand(command="files", description="قائمة الملفات"),
+            BotCommand(command="delete", description="حذف حملة/ملف"),
+            BotCommand(command="testpost", description="اختبار النشر"),
+        ])
+    except Exception:
+        pass
     await dp.start_polling(bot)
 
 
