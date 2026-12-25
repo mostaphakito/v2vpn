@@ -1,5 +1,5 @@
 {
-  "sni": "www.snapchat.com",
+  "sni": "yt4.ggpht.com",
   "protocol": "vmess",
   "network": "ws",
   "quota": 15,
@@ -10,5 +10,5 @@
   "inject_host": "",
   "inject_port": "",
   "inject_payload": "",
-  "updated_at": "2026-12-25T00:00:00"
+  "updated_at": "2026-12-25T18:02:32.577320"
 }
