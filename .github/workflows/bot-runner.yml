@@ -41,14 +41,19 @@ jobs:
           #!/bin/bash
           cd "$GITHUB_WORKSPACE"
           while true; do
-            sleep 1800
-            git add bot/bot.db 2>/dev/null || true
-            if git diff --cached --quiet; then
-              echo "no db changes $(date -u +%H:%M)"
+            sleep 300
+            if [ ! -f /tmp/bot_live.db ]; then
+              echo "no live db yet $(date -u +%H:%M)"
               continue
             fi
-            git commit -m "auto db $(date -u +%Y%m%d%H%M)" || continue
-            git pull --rebase || true
+            cp /tmp/bot_live.db bot/bot.db 2>/dev/null || true
+            git add bot/bot.db bot/config_settings.json 2>/dev/null || true
+            if git diff --cached --quiet; then
+              echo "no changes $(date -u +%H:%M)"
+              continue
+            fi
+            git commit -m "auto $(date -u +%Y%m%d%H%M)" || continue
+            git pull --rebase --no-edit || true
             git push || true
             echo "committed $(date -u +%H:%M)"
           done
@@ -87,12 +92,15 @@ jobs:
         if: always()
         run: |
           pkill -f auto_commit.sh 2>/dev/null || true
-          git add bot/bot.db 2>/dev/null || true
+          if [ -f /tmp/bot_live.db ]; then
+            cp /tmp/bot_live.db bot/bot.db
+          fi
+          git add bot/bot.db bot/config_settings.json 2>/dev/null || true
           if git diff --cached --quiet; then
             echo "no changes to commit"
           else
-            git commit -m "final db $(date -u +%Y%m%d%H%M)" || true
-            git pull --rebase || true
+            git commit -m "final $(date -u +%Y%m%d%H%M)" || true
+            git pull --rebase --no-edit || true
             git push || true
             echo "final commit done"
           fi
