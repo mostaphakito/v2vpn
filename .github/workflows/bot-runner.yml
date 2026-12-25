@@ -1,22 +1,102 @@
-- name: Run bot 5h55m
-  env:
-    BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
-    ADMIN_ID: ${{ secrets.ADMIN_ID }}
-    CHANNEL_ID: ${{ secrets.CHANNEL_ID }}
-    GROUP_ID: ${{ secrets.GROUP_ID }}
-    CHANNEL_LINK: ${{ secrets.CHANNEL_LINK }}
-    GROUP_LINK: ${{ secrets.GROUP_LINK }}
-    GH_PAT: ${{ secrets.GH_PAT }}
-    GH_REPO: ${{ secrets.GH_REPO }}
-  run: |
-    cd bot
-    python -u bot.py &
-    BOT_PID=$!
-    for i in $(seq 1 71); do
-      sleep 300
-      if ! kill -0 $BOT_PID 2>/dev/null; then
-        echo "bot died at $i"; break
-      fi
-    done
-    kill $BOT_PID 2>/dev/null || true
-    sleep 3
+name: Bot Runner
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 */6 * * *"
+
+concurrency:
+  group: bot-runner
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: true
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install deps
+        run: pip install --quiet -r bot/requirements.txt
+
+      - name: Configure git
+        run: |
+          git config --global user.name "bot-runner"
+          git config --global user.email "bot-runner@users.noreply.github.com"
+
+      - name: Auto-commit loop
+        run: |
+          cat > auto_commit.sh <<'EOF'
+          #!/bin/bash
+          cd "$GITHUB_WORKSPACE"
+          while true; do
+            sleep 1800
+            git add bot/bot.db 2>/dev/null || true
+            if git diff --cached --quiet; then
+              echo "no db changes $(date -u +%H:%M)"
+              continue
+            fi
+            git commit -m "auto db $(date -u +%Y%m%d%H%M)" || continue
+            git pull --rebase || true
+            git push || true
+            echo "committed $(date -u +%H:%M)"
+          done
+          EOF
+          chmod +x auto_commit.sh
+          nohup bash auto_commit.sh > auto.log 2>&1 &
+          echo "autocommit started"
+
+      - name: Run bot 5h55m
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          ADMIN_ID: ${{ secrets.ADMIN_ID }}
+          CHANNEL_ID: ${{ secrets.CHANNEL_ID }}
+          GROUP_ID: ${{ secrets.GROUP_ID }}
+          CHANNEL_LINK: ${{ secrets.CHANNEL_LINK }}
+          GROUP_LINK: ${{ secrets.GROUP_LINK }}
+          GH_PAT: ${{ secrets.GH_PAT }}
+          GH_REPO: ${{ secrets.GH_REPO }}
+        run: |
+          cd bot
+          python -u bot.py &
+          BOT_PID=$!
+          echo "bot pid $BOT_PID"
+          for i in $(seq 1 71); do
+            sleep 300
+            if ! kill -0 $BOT_PID 2>/dev/null; then
+              echo "bot died at $i"
+              break
+            fi
+            echo "alive $i/71 ($(date -u +%H:%M))"
+          done
+          kill $BOT_PID 2>/dev/null || true
+          sleep 3
+
+      - name: Final commit
+        if: always()
+        run: |
+          pkill -f auto_commit.sh 2>/dev/null || true
+          git add bot/bot.db 2>/dev/null || true
+          if git diff --cached --quiet; then
+            echo "no changes to commit"
+          else
+            git commit -m "final db $(date -u +%Y%m%d%H%M)" || true
+            git pull --rebase || true
+            git push || true
+            echo "final commit done"
+          fi
+
+      - name: Show auto log
+        if: always()
+        run: tail -40 auto.log 2>/dev/null || true
