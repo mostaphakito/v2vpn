@@ -1,0 +1,22 @@
+- name: Run bot 5h55m
+  env:
+    BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+    ADMIN_ID: ${{ secrets.ADMIN_ID }}
+    CHANNEL_ID: ${{ secrets.CHANNEL_ID }}
+    GROUP_ID: ${{ secrets.GROUP_ID }}
+    CHANNEL_LINK: ${{ secrets.CHANNEL_LINK }}
+    GROUP_LINK: ${{ secrets.GROUP_LINK }}
+    GH_PAT: ${{ secrets.GH_PAT }}
+    GH_REPO: ${{ secrets.GH_REPO }}
+  run: |
+    cd bot
+    python -u bot.py &
+    BOT_PID=$!
+    for i in $(seq 1 71); do
+      sleep 300
+      if ! kill -0 $BOT_PID 2>/dev/null; then
+        echo "bot died at $i"; break
+      fi
+    done
+    kill $BOT_PID 2>/dev/null || true
+    sleep 3
